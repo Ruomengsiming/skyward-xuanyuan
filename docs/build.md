@@ -1,0 +1,150 @@
+# 构建手册
+
+从零构建出可刷入的 recovery 镜像。上游 CI 的构建命令见 `.github/workflows/build.yml`，本文是把它
+搬到本机、并加上 KernelSU 模块的完整版。
+
+## 1. 前置
+
+| 项 | 版本 / 说明 |
+| --- | --- |
+| Rust | 由 `rust-toolchain.toml` 固定为 **1.100.0**，含 `aarch64-linux-android` target 与 clippy |
+| Android NDK | **r29**（CI 用 `nttld/setup-ndk` 的 r29） |
+| cargo-ndk | **4.1.2**（`cargo install cargo-ndk --version 4.1.2 --locked`） |
+| 宿主机 | **Linux 或 WSL**。Windows 上无法构建：`skyward-bootimg` 用了 Unix 专属 API（权限位、
+  `symlink`、`mknod`） |
+| KernelSU 模块 | 自行用 ddk 构建的 `kernelsu.ko`，见 [kernelsu.md](kernelsu.md#2-模块从哪来) |
+
+## 2. Android NDK 的两个坑
+
+这两个坑都会表现为 `clang-21: error: no input files` 或 `Permission denied`，但原因不同。
+
+**(a) 用 Python 的 `zipfile` 解压 NDK，符号链接会变成普通文件。** NDK 的 `clang` 是个包装脚本，
+内容是 `clang-21`；一旦它变成普通文本文件，执行时参数就丢了。检查与修复：
+
+```bash
+TC=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64
+ls -l "$TC/bin/clang"            # 应当是 lrwxrwxrwx … -> clang-21
+# 把"内容是目标名"的小文本文件重新变成符号链接
+for f in "$TC/bin"/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    [ "$(stat -c %s "$f")" -gt 64 ] && continue
+    body=$(head -c 64 "$f" | tr -d '\r\n')
+    [ -e "$TC/bin/$body" ] && rm -f "$f" && ln -s "$body" "$f"
+done
+chmod -R u+rwX "$ANDROID_NDK_HOME"
+"$TC/bin/clang" --version
+```
+
+**(b) NDK 的 bin 目录必须在 `PATH` 最前面**，且 `cc` crate 读的是**带连字符**的变量名
+（`CC_aarch64-linux-android`），而 bash 的变量名不能带连字符，只能用 `env` 传。
+
+## 3. 构建
+
+把下面这段放进一个脚本，`source` 后再执行三条构建命令：
+
+```bash
+export ANDROID_NDK_HOME=/path/to/android-ndk-r29
+TC=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64
+CLANG=$TC/bin/aarch64-linux-android30-clang
+export PATH="$TC/bin:$PATH"
+export CC_aarch64_linux_android=$CLANG
+export CXX_aarch64_linux_android=$TC/bin/aarch64-linux-android30-clang++
+export AR_aarch64_linux_android=$TC/bin/llvm-ar
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CLANG
+ndk() { env "CC_aarch64-linux-android=$CLANG" \
+            "CXX_aarch64-linux-android=$TC/bin/aarch64-linux-android30-clang++" \
+            "AR_aarch64-linux-android=$TC/bin/llvm-ar" "$@"; }
+```
+
+```bash
+# 1) recovery 本体（跑在手机上）
+ndk cargo build --locked --release -p skyward --target aarch64-linux-android
+
+# 2) 第二系统的首程序（静态链接：它运行在任何系统库加载之前）
+ndk env RUSTFLAGS='-C target-feature=+crt-static' \
+    cargo build --locked --release -p skyward-system-init \
+    --target aarch64-linux-android --target-dir target/system-init
+
+# 3) 打包器（跑在电脑上）
+cargo build --locked --release -p skyward-pack
+```
+
+产物：
+
+| 路径 | 用途 | 约 |
+| --- | --- | --- |
+| `target/aarch64-linux-android/release/skyward` | recovery 本体 | 11 MB |
+| `target/system-init/aarch64-linux-android/release/system-init` | 第二系统首程序 | 1 MB |
+| `target/release/skyward-pack` | 打包器 | 4.5 MB |
+
+## 4. 打包镜像
+
+先取得**原厂 recovery 分区镜像**（整分区，末尾带 AVB footer）。两种来源：从本机备份取出，
+或让打包器自己从原厂全量更新包里取：
+
+```bash
+# 打印该机型原厂版本、全量包地址与 recovery 分区 sha256
+skyward-pack stock --config devices/xuanyuan.toml
+# 只下载 recovery 分区并核对 sha256
+skyward-pack stock --config devices/xuanyuan.toml --out stock/recovery.img
+```
+
+打包（**注意 `--kernelsu` 是本分支新增的参数**）：
+
+```bash
+skyward-pack recovery \
+  --stock stock/recovery.img \
+  --binary target/aarch64-linux-android/release/skyward \
+  --system-init target/system-init/aarch64-linux-android/release/system-init \
+  --config devices/xuanyuan.toml \
+  --font resources/fonts/MiSansVF.ttf \
+  --mono resources/fonts/KirkMono-Regular.ttf \
+  --mono-license resources/fonts/KirkMono-OFL.txt \
+  --kernelsu /path/to/kernelsu.ko \
+  --out out/skyward-xuanyuan-OS4.0.5.0.XOACNXM-ksu.img
+```
+
+输出形如：
+
+```
+wrote out/skyward-xuanyuan-OS4.0.5.0.XOACNXM-ksu.img (0 bytes kernel, 54253121 bytes ramdisk, 104857600 bytes in all)
+```
+
+`0 bytes kernel` 是正常的：vendor/stock recovery 的 ramdisk 与内核分居两个分区，这里只重打 ramdisk。
+
+## 5. 校验产物
+
+```bash
+# 镜像里都有什么
+skyward-pack list out/skyward-xuanyuan-OS4.0.5.0.XOACNXM-ksu.img | grep skyward/
+
+# 取回模块并核对，必须与构建产物一致
+skyward-pack cat out/skyward-xuanyuan-OS4.0.5.0.XOACNXM-ksu.img skyward/kernelsu.ko | sha256sum
+sha256sum /path/to/kernelsu.ko
+```
+
+镜像尺寸应**正好等于 recovery 分区容量**（`xuanyuan` 为 `104857600` 字节）。
+
+## 6. 质量门禁
+
+与 CI 一致，三项都必须通过：
+
+```bash
+cargo clippy --locked --workspace --all-targets -- -D warnings          # 电脑端代码
+cargo test --locked --workspace                                          # 电脑端测试
+ndk cargo clippy --locked --workspace --all-targets \
+    --target aarch64-linux-android -- -D warnings                        # 手机端代码
+```
+
+界面文案的键集在 `crates/skyward-ui/locales/*.toml`，**构建脚本要求所有语言与 `en.toml` 的键完全一致**：
+新增一条文案必须 15 个语言文件一起加，否则 `skyward-ui` 的构建脚本会直接报错。
+
+## 7. 常见失败
+
+| 现象 | 原因 |
+| --- | --- |
+| `clang-21: error: no input files` | NDK 的符号链接被解压成了文本文件（§2a） |
+| `ring` / `zstd-sys` 构建脚本失败 | 没设带连字符的 `CC_aarch64-linux-android`（§2b） |
+| `Permission denied` 执行 clang | 解压时丢了执行位，`chmod -R u+x` |
+| `Could not resolve host: index.crates.io`（WSL） | WSL 的 DNS 代理失效；在 `/etc/resolv.conf` 写 `nameserver 8.8.8.8` |
+| 文案构建报 `xx.toml lacks what en.toml has` | 新文案没同步到全部语言文件 |

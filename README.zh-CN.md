@@ -4,6 +4,10 @@
 
 [English](README.md) | 简体中文
 
+> **本仓库把 Skyward 适配到小米 15 Ultra（`xuanyuan`），并集成 KernelSU。**
+> 它可以读写 `vendor_boot`，recovery 里多了一个 **KernelSU** 页面：把 KernelSU 的内核模块写进手机的
+> vendor boot 镜像、再摘除，并开关 KernelSU 管理的模块。文档索引见 [docs/INDEX.md](docs/INDEX.md)。
+
 Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 
 <p align="center">

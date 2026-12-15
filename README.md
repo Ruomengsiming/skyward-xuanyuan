@@ -4,6 +4,11 @@
 
 English | [简体中文](README.zh-CN.md)
 
+> **This repository adapts Skyward to the Xiaomi 15 Ultra (`xuanyuan`) and adds KernelSU.**
+> It can read and write `vendor_boot`, and its recovery gains a **KernelSU** page that
+> installs the KernelSU kernel module into the phone's vendor boot image, removes it again
+> and switches the modules KernelSU manages. Start at [docs/INDEX.md](docs/INDEX.md).
+
 Skyward is a recovery written in Rust, from scratch.
 
 <p align="center">
