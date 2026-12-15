@@ -2,6 +2,7 @@ use crate::app::{
     Action, BackupAt, BackupEnd, BackupField, BackupJob, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
     FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keep, Keys, LeftOut, LeftOutWhy, Log,
     Menu, Missing, Part, Pick, Place, Region, Rows,
+    KernelSuJob,
     Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Wipe,
     ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, LOGS, MEDIA_PART, SCREEN_OFF, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, slider_place, starting,
 };
@@ -104,6 +105,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::FontLicense => font_license(cx),
         Screen::Slot => slot(cx),
         Screen::Systems => systems(cx),
+        Screen::KernelSu => kernelsu(cx),
         Screen::Fastboot => fastboot(cx),
         Screen::Erase => erase(cx),
         Screen::CantStart => cant_start(cx),
@@ -318,9 +320,10 @@ pub fn home_with_active(cx: &Ctx, active: Option<Screen>) -> Frame {
     out.extend(hits(&tools.rows, &tool_screens.map(Action::Open)));
     y = tools.bottom + t.m.card_gap;
     let target = l.pick(REBOOT_TARGETS[cx.state.reboot].0);
-    let system_screens = [Screen::Wipe, Screen::Advanced, Screen::Settings, Screen::Reboot];
+    let system_screens = [Screen::KernelSu, Screen::Wipe, Screen::Advanced, Screen::Settings, Screen::Reboot];
     let system_active = active.and_then(|a| system_screens.iter().position(|&s| s == a));
     let system = widgets::list_active(&mut c, t, f, y, &[
+        Row::new(l.pick(texts::kernelsu::TITLE)).icon(PURPLE, Icon::Shield),
         Row::new(l.pick(texts::page::WIPE)).icon(RED, Icon::Wipe),
         Row::new(l.pick(texts::page::ADVANCED)).icon(SLATE, Icon::More),
         Row::new(l.pick(texts::page::SETTINGS)).icon(SLATE, Icon::Gear),
@@ -445,6 +448,81 @@ pub fn screen_off(cx: &Ctx) -> Frame {
         widgets::footnote(&mut c, t, f, y, l.pick(texts::screen_off::STAYS_ON));
     }
     Frame::new(t, c, hits(&times.rows, &picks), l.pick(texts::page::SCREEN_TIMEOUT), top)
+}
+
+/// KernelSU: whether its kernel module is in the vendor boot image, the
+/// modules it manages, and what can be done with them.
+pub fn kernelsu(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+
+    let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::kernelsu::TITLE));
+    // A write under way says what it is doing; otherwise the page says what
+    // the vendor boot image holds, or why it could not be read.
+    let status: Option<String> = match (&s.kernelsu_job, &s.kernelsu) {
+        (Some(KernelSuJob::Installing), _) => Some(l.pick(texts::kernelsu::INSTALLING).to_string()),
+        (Some(KernelSuJob::Removing), _) => Some(l.pick(texts::kernelsu::REMOVING).to_string()),
+        (None, Some(Ok(ks))) => Some(match ks.module {
+            Some(bytes) => format!("{} · {}", l.pick(texts::kernelsu::INSTALLED), fmt::bytes(bytes as u64)),
+            None => l.pick(texts::kernelsu::NOT_INSTALLED).to_string(),
+        }),
+        _ => None,
+    };
+    let why = match (&s.kernelsu_job, &s.kernelsu) {
+        (None, Some(Err(why))) => Some(why),
+        _ => None,
+    };
+    let line = match (&status, why) {
+        (Some(status), _) => status.as_str(),
+        (None, Some(_)) => l.pick(texts::kernelsu::UNREADABLE),
+        (None, None) => l.pick(texts::kernelsu::READING),
+    };
+    let list = widgets::list(&mut c, t, f, y, &[Row::new(line).trail(Trail::None)]);
+    let mut y = list.bottom;
+    if let Some(why) = why {
+        y = widgets::footnote(&mut c, t, f, y, why);
+    }
+
+    // Nothing is asked of the phone while a write is under way, and a module
+    // is offered only once the image could be read: a write it cannot read
+    // is one it cannot change.
+    if s.kernelsu_job.is_none() {
+        let mut actions = Vec::new();
+        let mut picks = Vec::new();
+        match &s.kernelsu {
+            Some(Ok(ks)) if ks.module.is_some() => {
+                actions.push(Row::new(l.pick(texts::kernelsu::REMOVE)).icon(RED, Icon::Wipe));
+                picks.push(Action::KernelSuRemove);
+            }
+            Some(Ok(_)) => {
+                actions.push(Row::new(l.pick(texts::kernelsu::INSTALL)).icon(GREEN, Icon::Install));
+                picks.push(Action::KernelSuInstall);
+            }
+            _ => {}
+        }
+        actions.push(Row::new(l.pick(texts::kernelsu::REFRESH)).icon(SLATE, Icon::Gear));
+        picks.push(Action::KernelSuRefresh);
+        y = widgets::section(&mut c, t, f, y, l.pick(texts::kernelsu::ACTIONS));
+        let doing = widgets::list(&mut c, t, f, y, &actions);
+        out.extend(hits(&doing.rows, &picks));
+        y = doing.bottom;
+    }
+
+    if let Some(Ok(ks)) = &s.kernelsu {
+        y = widgets::section(&mut c, t, f, y, l.pick(texts::kernelsu::MODULES));
+        if ks.modules.is_empty() {
+            widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::kernelsu::NO_MODULES)).trail(Trail::None)]);
+        } else {
+            let rows: Vec<Row> = ks.modules.iter().map(|m| Row::new(&m.name).subtitle(&m.version).trail(Trail::Switch(m.loaded()))).collect();
+            let list = widgets::list(&mut c, t, f, y, &rows);
+            let toggle: Vec<Action> = (0..ks.modules.len()).map(Action::KernelSuToggle).collect();
+            out.extend(hits(&list.rows, &toggle));
+        }
+    }
+
+    Frame::new(t, c, out, l.pick(texts::kernelsu::TITLE), top)
 }
 
 /// Mount manager: the slot's partitions, each with a switch to mount it

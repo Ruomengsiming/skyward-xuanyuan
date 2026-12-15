@@ -667,6 +667,35 @@ impl App {
                     return vec![Effect::StopSkywardUpdate];
                 }
             }
+            Action::KernelSuInstall => {
+                self.state.kernelsu_job = Some(KernelSuJob::Installing);
+                self.refresh();
+                return vec![Effect::InstallKernelSu];
+            }
+            Action::KernelSuRemove => {
+                self.state.kernelsu_job = Some(KernelSuJob::Removing);
+                self.refresh();
+                return vec![Effect::RemoveKernelSu];
+            }
+            Action::KernelSuRefresh => return vec![Effect::ReadKernelSu],
+            Action::KernelSuToggle(k) => {
+                let Some(Ok(ks)) = &self.state.kernelsu else {
+                    return Vec::new();
+                };
+                let Some(m) = ks.modules.get(k) else {
+                    return Vec::new();
+                };
+                return vec![Effect::SetKernelSuModule { id: m.id.clone(), on: !m.loaded() }];
+            }
+            Action::KernelSuRemoveModule(k) => {
+                let Some(Ok(ks)) = &self.state.kernelsu else {
+                    return Vec::new();
+                };
+                let Some(m) = ks.modules.get(k) else {
+                    return Vec::new();
+                };
+                return vec![Effect::RemoveKernelSuModule { id: m.id.clone() }];
+            }
             Action::Unavailable(text) => self.say(text, now),
         }
         Vec::new()

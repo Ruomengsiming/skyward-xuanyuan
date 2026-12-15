@@ -1551,3 +1551,20 @@ none = "Tidak ada yang dapat diinstal di sini"
 no_usb_drive = "Tidak ada drive USB"
 connect_usb_drive = "Hubungkan drive USB melalui OTG untuk melihat filenya di sini."
 usb_drive_format = "Gunakan drive USB berformat FAT32 atau exFAT. {why}"
+
+# KernelSU: whether its kernel module is in the vendor boot image, and the
+# modules it manages.
+[kernelsu]
+title = "KernelSU"
+reading = "Reading"
+unreadable = "Couldn't read"
+not_installed = "Not installed"
+installed = "Installed"
+actions = "Actions"
+install = "Install KernelSU"
+remove = "Remove KernelSU"
+refresh = "Refresh"
+modules = "Modules"
+no_modules = "No modules"
+installing = "Writing the vendor boot image"
+removing = "Taking the module out"

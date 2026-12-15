@@ -1565,3 +1565,20 @@ none = "Burada yüklenecek bir şey yok"
 no_usb_drive = "USB bellek yok"
 connect_usb_drive = "Dosyalarını burada görmek için OTG ile bir USB bellek bağlayın."
 usb_drive_format = "FAT32 veya exFAT olarak biçimlendirilmiş bir USB bellek kullanın. {why}"
+
+# KernelSU: whether its kernel module is in the vendor boot image, and the
+# modules it manages.
+[kernelsu]
+title = "KernelSU"
+reading = "Reading"
+unreadable = "Couldn't read"
+not_installed = "Not installed"
+installed = "Installed"
+actions = "Actions"
+install = "Install KernelSU"
+remove = "Remove KernelSU"
+refresh = "Refresh"
+modules = "Modules"
+no_modules = "No modules"
+installing = "Writing the vendor boot image"
+removing = "Taking the module out"

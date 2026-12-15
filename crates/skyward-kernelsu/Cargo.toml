@@ -1,0 +1,16 @@
+[package]
+name = "skyward-kernelsu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+skyward-bootimg = { path = "../skyward-bootimg" }
+
+[dev-dependencies]
+abootimg-oxide = "0.5.2"
+tempfile = "3.27.0"

@@ -1593,3 +1593,20 @@ none = "Тут немає чого встановлювати"
 no_usb_drive = "USB-накопичувача немає"
 connect_usb_drive = "Під’єднайте USB-накопичувач через OTG, щоб побачити тут його файли."
 usb_drive_format = "Використовуйте USB-накопичувач, відформатований у FAT32 або exFAT. {why}"
+
+# KernelSU: whether its kernel module is in the vendor boot image, and the
+# modules it manages.
+[kernelsu]
+title = "KernelSU"
+reading = "Reading"
+unreadable = "Couldn't read"
+not_installed = "Not installed"
+installed = "Installed"
+actions = "Actions"
+install = "Install KernelSU"
+remove = "Remove KernelSU"
+refresh = "Refresh"
+modules = "Modules"
+no_modules = "No modules"
+installing = "Writing the vendor boot image"
+removing = "Taking the module out"

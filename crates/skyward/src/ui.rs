@@ -2836,6 +2836,60 @@ impl Pages<'_> {
         self.carry_out(effects, monotonic_ms())
     }
 
+    /// Where KernelSU stands: whether its module is in the vendor boot
+    /// image, and the modules it manages.
+    fn read_kernelsu(&self) -> std::result::Result<skyward_ui::app::KernelSu, String> {
+        let image = std::fs::read(self.vendor_boot_path().map_err(|e| format!("{e:#}"))?).map_err(|e| format!("{e:#}"))?;
+        let module = skyward_kernelsu::installed(&image).map_err(|e| format!("{e:#}"))?;
+        let modules = skyward_kernelsu::modules(&skyward_kernelsu::modules_dir()).map_err(|e| format!("{e:#}"))?;
+        Ok(skyward_ui::app::KernelSu { module, modules })
+    }
+
+    /// The vendor boot image the phone starts from, as the links the phone
+    /// gives its partitions name it.
+    fn vendor_boot_path(&self) -> Result<std::path::PathBuf> {
+        let slot = self.info.slot.context("only an A/B phone has a vendor boot image")?;
+        Ok(std::path::Path::new("/dev/block/by-name").join(format!("vendor_boot{}", slot.suffix())))
+    }
+
+    /// Read the vendor boot image, let `f` write the new one, and write it
+    /// back where it came from.
+    fn write_vendor_boot_with<F>(&mut self, f: F) -> Result<()>
+    where
+        F: FnOnce(&[u8]) -> Result<Vec<u8>>,
+    {
+        let path = self.vendor_boot_path()?;
+        let image = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let out = f(&image)?;
+        std::fs::write(&path, &out).with_context(|| format!("write {}", path.display()))?;
+        Ok(())
+    }
+
+    fn install_kernelsu(&mut self) -> std::result::Result<skyward_ui::app::KernelSu, String> {
+        self.write_vendor_boot_with(|image| {
+            let carried = std::path::Path::new("/").join(skyward_config::ramdisk::KERNELSU);
+            let ko = std::fs::read(&carried).with_context(|| format!("read {}", carried.display()))?;
+            skyward_kernelsu::install(image, &ko)
+        })
+        .map_err(|e| format!("{e:#}"))?;
+        self.read_kernelsu()
+    }
+
+    fn remove_kernelsu(&mut self) -> std::result::Result<skyward_ui::app::KernelSu, String> {
+        self.write_vendor_boot_with(skyward_kernelsu::remove).map_err(|e| format!("{e:#}"))?;
+        self.read_kernelsu()
+    }
+
+    fn set_kernelsu_module(&mut self, id: &str, on: bool) -> std::result::Result<skyward_ui::app::KernelSu, String> {
+        skyward_kernelsu::set_enabled(&skyward_kernelsu::modules_dir(), id, on).map_err(|e| format!("{e:#}"))?;
+        self.read_kernelsu()
+    }
+
+    fn remove_kernelsu_module(&mut self, id: &str) -> std::result::Result<skyward_ui::app::KernelSu, String> {
+        skyward_kernelsu::ask_remove(&skyward_kernelsu::modules_dir(), id).map_err(|e| format!("{e:#}"))?;
+        self.read_kernelsu()
+    }
+
     /// Do what a page asks for, and give what the pages ask for in answer
     /// to it.
     fn effect(&mut self, fx: Effect, now: u64) -> Result<Vec<Effect>> {
@@ -2962,6 +3016,26 @@ impl Pages<'_> {
                 // An update in the other slot starts with that slot,
                 // which a system's updater may not have set yet.
                 self.app.set_boot_slots(read_slots());
+            }
+            Effect::ReadKernelSu => {
+                let read = self.read_kernelsu();
+                self.app.set_kernelsu(read);
+            }
+            Effect::InstallKernelSu => {
+                let done = self.install_kernelsu();
+                self.app.set_kernelsu(done);
+            }
+            Effect::RemoveKernelSu => {
+                let done = self.remove_kernelsu();
+                self.app.set_kernelsu(done);
+            }
+            Effect::SetKernelSuModule { id, on } => {
+                let done = self.set_kernelsu_module(&id, on);
+                self.app.set_kernelsu(done);
+            }
+            Effect::RemoveKernelSuModule { id } => {
+                let done = self.remove_kernelsu_module(&id);
+                self.app.set_kernelsu(done);
             }
             Effect::Merge => {
                 ensure!(self.merger.is_none(), "the update is being merged already");

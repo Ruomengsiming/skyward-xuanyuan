@@ -1579,3 +1579,20 @@ none = "Qui non c'è nulla da installare"
 no_usb_drive = "Nessuna unità USB"
 connect_usb_drive = "Collega un'unità USB tramite OTG per vederne qui i file."
 usb_drive_format = "Usa un'unità USB formattata in FAT32 o exFAT. {why}"
+
+# KernelSU: whether its kernel module is in the vendor boot image, and the
+# modules it manages.
+[kernelsu]
+title = "KernelSU"
+reading = "Reading"
+unreadable = "Couldn't read"
+not_installed = "Not installed"
+installed = "Installed"
+actions = "Actions"
+install = "Install KernelSU"
+remove = "Remove KernelSU"
+refresh = "Refresh"
+modules = "Modules"
+no_modules = "No modules"
+installing = "Writing the vendor boot image"
+removing = "Taking the module out"

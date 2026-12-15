@@ -1565,3 +1565,20 @@ none = "Không có gì để cài ở đây"
 no_usb_drive = "Không có ổ USB"
 connect_usb_drive = "Kết nối ổ USB qua OTG để xem các tệp của nó tại đây."
 usb_drive_format = "Hãy dùng ổ USB định dạng FAT32 hoặc exFAT. {why}"
+
+# KernelSU: whether its kernel module is in the vendor boot image, and the
+# modules it manages.
+[kernelsu]
+title = "KernelSU"
+reading = "Reading"
+unreadable = "Couldn't read"
+not_installed = "Not installed"
+installed = "Installed"
+actions = "Actions"
+install = "Install KernelSU"
+remove = "Remove KernelSU"
+refresh = "Refresh"
+modules = "Modules"
+no_modules = "No modules"
+installing = "Writing the vendor boot image"
+removing = "Taking the module out"

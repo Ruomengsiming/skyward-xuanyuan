@@ -48,6 +48,7 @@ mod filesystem;
 mod frame;
 mod input;
 mod install;
+mod kernelsu;
 mod keys;
 mod manager;
 mod mount;
@@ -177,6 +178,9 @@ pub enum Screen {
     /// The installed system and the one Skyward installed beside it: which
     /// of them starts, switching between them, and taking the other away.
     Systems,
+    /// KernelSU: whether its kernel module is in the vendor boot image, to
+    /// load as the phone starts, and the modules it manages.
+    KernelSu,
     /// The phone's own fastbootd serving the computer's fastboot, and where
     /// to go from it. Its only page, worked with the keys: the partitions
     /// the touchscreen runs from are left out while fastbootd rewrites
@@ -465,6 +469,18 @@ pub enum Action {
     UpdateSkyward,
     /// Stop downloading the build.
     StopSkywardUpdate,
+    /// Put KernelSU's kernel module into the vendor boot image, to load as
+    /// the phone starts.
+    KernelSuInstall,
+    /// Take KernelSU's kernel module out of the vendor boot image.
+    KernelSuRemove,
+    /// Read where KernelSU stands again.
+    KernelSuRefresh,
+    /// Have the phone not load the module at this place in the list as it
+    /// starts, or load it again.
+    KernelSuToggle(usize),
+    /// Have the phone take the module at this place in the list away.
+    KernelSuRemoveModule(usize),
     /// A control whose work is not wired up yet; touching it says so.
     Unavailable(&'static str),
 }
@@ -707,6 +723,20 @@ pub enum Effect {
     /// [`App::skyward_ended`].
     UpdateSkyward(Build),
     StopSkywardUpdate,
+    /// Read whether KernelSU's kernel module is in the vendor boot image,
+    /// and the modules it manages, telling it with [`App::set_kernelsu`].
+    ReadKernelSu,
+    /// Put KernelSU's kernel module into the vendor boot image, telling how
+    /// it went with [`App::set_kernelsu`].
+    InstallKernelSu,
+    /// Take KernelSU's kernel module out of the vendor boot image, telling
+    /// how it went with [`App::set_kernelsu`].
+    RemoveKernelSu,
+    /// Have the phone not load the module `id` as it starts, or load it
+    /// again.
+    SetKernelSuModule { id: String, on: bool },
+    /// Have the phone take the module `id` away as it starts.
+    RemoveKernelSuModule { id: String },
     /// Merge the update that waits in the slot the phone runs from,
     /// telling how it goes with [`App::set_update`].
     Merge,

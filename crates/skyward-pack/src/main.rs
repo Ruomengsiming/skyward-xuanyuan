@@ -68,6 +68,11 @@ enum Cmd {
         /// The monospaced typeface's licence, which goes with it.
         #[arg(long)]
         mono_license: PathBuf,
+        /// KernelSU's kernel module built for the device's kernel, which the
+        /// KernelSU page writes into the vendor boot image; left out, the
+        /// image carries none.
+        #[arg(long)]
+        kernelsu: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -125,7 +130,7 @@ fn main() -> Result<()> {
             img.kernel = BootImage::read(&kernel)?.kernel;
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, out } => {
+        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, kernelsu, out } => {
             let size = partition_size(&stock)?;
             let mut img = BootImage::read(&stock)?;
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
@@ -155,6 +160,12 @@ fn main() -> Result<()> {
                 rd.add(paths::TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
             }
             rd.add(paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
+            // KernelSU's kernel module, which its page writes into the
+            // phone's vendor boot image; it is the phone's own kernel it was
+            // built for.
+            if let Some(kernelsu) = &kernelsu {
+                rd.add(paths::KERNELSU, 0o644, read(kernelsu)?)?;
+            }
             // On an unlocked device adbd keeps root when ro.secure is 0 and
             // lets any computer in without authorization when ro.adb.secure is
             // 0; init lets a later line of a property file override an earlier
