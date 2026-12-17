@@ -19,7 +19,6 @@
 | 构建产物 `out/`（3 个镜像，其中一个 100 MiB） | 加入 `.gitignore`，不提交 |
 | 本地下载/中间目录 `stock/`、`tools/` | 加入 `.gitignore`，不提交 |
 | 编译缓存 `target/` | 上游已排除 |
-| KernelSU 模块二进制 `kernelsu.ko` | 不随仓库分发，见第 4 节 |
 | 会话脚本、备份清单、真机日志 | 都在仓库之外，未纳入 |
 
 **审计结果：在已跟踪与待提交文件中，没有发现本机绝对路径、设备序列号、令牌或私钥。**
@@ -31,11 +30,18 @@
 | `devices/xuanyuan.toml` 的 `[stock]` 段：原厂版本号、全量更新包地址、recovery 分区 SHA-256 | 这是**公开的固件信息**（厂商更新服务器），且打包器必须用它核对基底镜像。上游对其它机型同样保留这些值 |
 | 上游测试夹具中的机型号（`crates/skyward-programs/tests/described/xuanyuan/…`） | 上游既有文件，非本分支添加，也不构成个人信息 |
 | 分区名称与容量（见 [xuanyuan-port.md](xuanyuan-port.md#2-分区)） | 同一固件版本下所有同型号机器一致，属于固件事实而非个人标识 |
+| `devices/xuanyuan/magisk/` 与 `devices/xuanyuan/magisk-alpha/` 的 Magisk 工具二进制 | 本分支**内置**的保底工具，派生自 Magisk 项目（GPL-2.0），见第 4 节 |
+| `devices/xuanyuan/sukisu/` 的 SukiSU 预烘焙镜像（`sukisu_patched_boot.img`、`stock_init_boot.img`） | 本分支**预烘焙**的镜像，派生自 SukiSU-Nova v3.0.0（GPL-2.0）与本机原厂 `init_boot`，见第 4 节；随仓库提交 |
 
 ## 4. 二进制与许可
 
-- **不分发 `kernelsu.ko`**：它派生自 KernelSU 源码，应按 KernelSU 的说明在本地构建（见
-  [kernelsu.md](kernelsu.md#2-模块从哪来)）。本仓库只提供构建与注入的工具链。
+- **Magisk 工具随仓库提交**：`devices/xuanyuan/magisk/`（Stable）与
+  `devices/xuanyuan/magisk-alpha/`（Alpha）里的 `magiskboot`、`magiskinit`、`magisk`、`init-ld`、
+  `boot_patch.sh`、`util_functions.sh`、`stub.apk` 派生自 Magisk 项目，按其许可（GPL-2.0）分发。
+  它们不是本仓库的产物，但 `devices/xuanyuan/` 整体随仓库提交，也不构成个人信息。
+- **SukiSU 预烘焙镜像随仓库提交**：`devices/xuanyuan/sukisu/` 里的 `sukisu_patched_boot.img` 与
+  `stock_init_boot.img` 派生自 SukiSU-Nova v3.0.0（GPL-2.0）与本机原厂 `init_boot`，同样随
+  `devices/xuanyuan/` 提交，也不构成个人信息。
 - 本仓库代码与上游一致，采用 **AGPL-3.0-or-later**（见 [LICENSE](../LICENSE)）。
 - 若要分发打好的 recovery 镜像，请用 GitHub Release 附上（仓库单文件上限 100 MiB，
   而镜像正好是 100 MiB），并遵守 AGPL 的源码提供义务。
@@ -50,4 +56,8 @@ git ls-files --others --exclude-standard -z | xargs -0 grep -l -I -E "$PATTERNS"
 git ls-files --others --exclude-standard | grep -E '\.(img|zip|ko|so|apk)$'
 ```
 
-三条命令都应当没有输出。若之后新增了设备相关文件，请重跑一次。
+> 第三条会命中 `devices/xuanyuan/**/stub.apk`（**有意随仓库提交**的 Magisk 工具）与
+> `devices/xuanyuan/sukisu/*.img`（**有意随仓库提交**的 SukiSU 预烘焙镜像，见第 3、4 节），
+> 都不是泄漏。其余两条应当没有输出。
+
+三条命令中除上述有意保留项外都应当没有输出。若之后新增了设备相关文件，请重跑一次。

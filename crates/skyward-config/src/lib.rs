@@ -34,9 +34,11 @@ pub mod ramdisk {
     pub const TASK_PROFILES: &str = "system/etc/task_profiles.json";
     /// The init rules that set up file transfer's USB function.
     pub const MTP_RC: &str = "system/etc/init/skyward-mtp.rc";
-    /// KernelSU's kernel module as it is carried here, for the page that
-    /// writes it into the phone's vendor boot image.
-    pub const KERNELSU: &str = "skyward/kernelsu.ko";
+    /// Where the packer puts the Magisk boot-patch tools the recovery
+    /// carries, under system/bin: the stable build, and the alpha one.
+    pub const MAGISK: &str = "system/bin/magisk";
+    pub const MAGISK_ALPHA: &str = "system/bin/magisk-alpha";
+    pub const SUKISU: &str = "system/bin/sukisu";
 
     /// Whether the running root is Skyward's recovery ramdisk.
     pub fn in_recovery() -> bool {

@@ -48,7 +48,8 @@ mod filesystem;
 mod frame;
 mod input;
 mod install;
-mod kernelsu;
+mod magisk;
+mod sukisu;
 mod keys;
 mod manager;
 mod mount;
@@ -77,6 +78,8 @@ pub use entry::*;
 pub use filesystem::*;
 pub use frame::*;
 pub use install::*;
+pub use magisk::*;
+pub use sukisu::*;
 pub use manager::*;
 pub use mount::*;
 pub use prefs::*;
@@ -178,9 +181,12 @@ pub enum Screen {
     /// The installed system and the one Skyward installed beside it: which
     /// of them starts, switching between them, and taking the other away.
     Systems,
-    /// KernelSU: whether its kernel module is in the vendor boot image, to
-    /// load as the phone starts, and the modules it manages.
-    KernelSu,
+    /// Magisk's build and modules under /data/adb, and whether its
+    /// channel has a newer build.
+    Magisk,
+    /// SukiSU as the recovery carries it: the init boot it patched, what
+    /// kernel that image is for, and what the phone runs.
+    SukiSU,
     /// The phone's own fastbootd serving the computer's fastboot, and where
     /// to go from it. Its only page, worked with the keys: the partitions
     /// the touchscreen runs from are left out while fastbootd rewrites
@@ -469,18 +475,23 @@ pub enum Action {
     UpdateSkyward,
     /// Stop downloading the build.
     StopSkywardUpdate,
-    /// Put KernelSU's kernel module into the vendor boot image, to load as
-    /// the phone starts.
-    KernelSuInstall,
-    /// Take KernelSU's kernel module out of the vendor boot image.
-    KernelSuRemove,
-    /// Read where KernelSU stands again.
-    KernelSuRefresh,
-    /// Have the phone not load the module at this place in the list as it
-    /// starts, or load it again.
-    KernelSuToggle(usize),
-    /// Have the phone take the module at this place in the list away.
-    KernelSuRemoveModule(usize),
+    /// Turn the Magisk module at this place in the list on or off.
+    MagiskEnabled { index: usize, enabled: bool },
+    /// Ask Magisk to remove the module at this place in the list at its
+    /// next start.
+    MagiskRemove(usize),
+    /// Patch the system slot's boot with Magisk in one step, on the
+    /// channel this names.
+    InstallMagisk(MagiskChannel),
+    /// Ask Magisk's channel for the newest stable build.
+    CheckMagisk,
+    /// Write the SukiSU init boot the recovery carries into the system
+    /// slot, once the phone's kernel is the one it was built for.
+    InstallSukiSU,
+    /// Put the stock init boot back, taking SukiSU out again.
+    UninstallSukiSU,
+    /// Ask SukiSU-Nova's releases for a newer build.
+    CheckSukiSU,
     /// A control whose work is not wired up yet; touching it says so.
     Unavailable(&'static str),
 }
@@ -723,20 +734,34 @@ pub enum Effect {
     /// [`App::skyward_ended`].
     UpdateSkyward(Build),
     StopSkywardUpdate,
-    /// Read whether KernelSU's kernel module is in the vendor boot image,
-    /// and the modules it manages, telling it with [`App::set_kernelsu`].
-    ReadKernelSu,
-    /// Put KernelSU's kernel module into the vendor boot image, telling how
-    /// it went with [`App::set_kernelsu`].
-    InstallKernelSu,
-    /// Take KernelSU's kernel module out of the vendor boot image, telling
-    /// how it went with [`App::set_kernelsu`].
-    RemoveKernelSu,
-    /// Have the phone not load the module `id` as it starts, or load it
-    /// again.
-    SetKernelSuModule { id: String, on: bool },
-    /// Have the phone take the module `id` away as it starts.
-    RemoveKernelSuModule { id: String },
+    /// Read Magisk's build and modules under /data/adb, telling them with
+    /// [`App::magisk_read`].
+    ReadMagisk,
+    /// Ask Magisk's channel for a newer build, telling what it answered
+    /// with [`App::magisk_checked`].
+    CheckMagisk,
+    /// Turn the Magisk module `id` on or off for the system's next start,
+    /// telling how it went with [`App::magisk_failed`].
+    MagiskEnabled { id: String, enabled: bool },
+    /// Ask Magisk to remove the module `id` at its next start, telling how
+    /// it went with [`App::magisk_failed`].
+    MagiskRemove(String),
+    /// Patch the system slot's boot with the Magisk tools the recovery
+    /// carries for `channel` and write it back, telling how it went with
+    /// [`App::magisk_installed`].
+    InstallMagisk(MagiskChannel),
+    /// Read what the recovery carries of SukiSU and what the phone runs,
+    /// telling them with [`App::sukisu_read`].
+    ReadSukiSU,
+    /// Write the SukiSU init boot into the system slot's init boot,
+    /// telling how it went with [`App::sukisu_done`].
+    InstallSukiSU,
+    /// Put the stock init boot back, taking SukiSU out, telling how it
+    /// went with [`App::sukisu_done`].
+    UninstallSukiSU,
+    /// Ask SukiSU-Nova's releases for a newer build, telling what it
+    /// answered with [`App::sukisu_checked`].
+    CheckSukiSU,
     /// Merge the update that waits in the slot the phone runs from,
     /// telling how it goes with [`App::set_update`].
     Merge,

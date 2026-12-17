@@ -1,7 +1,7 @@
 # 构建手册
 
 从零构建出可刷入的 recovery 镜像。上游 CI 的构建命令见 `.github/workflows/build.yml`，本文是把它
-搬到本机、并加上 KernelSU 模块的完整版。
+搬到本机、并内置 Magisk（Stable + Alpha 双通道）的完整版。
 
 ## 1. 前置
 
@@ -12,9 +12,10 @@
 | cargo-ndk | **4.1.2**（`cargo install cargo-ndk --version 4.1.2 --locked`） |
 | 宿主机 | **Linux 或 WSL**。Windows 上无法构建：`skyward-bootimg` 用了 Unix 专属 API（权限位、
   `symlink`、`mknod`） |
-| KernelSU 模块 | 自行用 ddk 构建的 `kernelsu.ko`，见 [kernelsu.md](kernelsu.md#2-模块从哪来) |
+| Magisk 工具 | 已随仓库提供：`devices/xuanyuan/magisk/`（Stable）与 `devices/xuanyuan/magisk-alpha/`（Alpha），
+  见 [magisk.md](magisk.md#2-工具从哪来)。无需单独构建 |
 
-## 2. Android NDK 的两个坑
+## 2. Android NDK 的三个坑
 
 这两个坑都会表现为 `clang-21: error: no input files` 或 `Permission denied`，但原因不同。
 
@@ -37,6 +38,12 @@ chmod -R u+rwX "$ANDROID_NDK_HOME"
 
 **(b) NDK 的 bin 目录必须在 `PATH` 最前面**，且 `cc` crate 读的是**带连字符**的变量名
 （`CC_aarch64-linux-android`），而 bash 的变量名不能带连字符，只能用 `env` 传。
+
+**(c) `ANDROID_NDK_HOME` 必须指向含 `toolchains/llvm/prebuilt/linux-x86_64/bin/` 的 NDK 根目录。**
+若它指向的目录只有 `AndroidVersion.txt`/`include`/`lib`/`libexec`（缺 `bin/`，常见于把
+`$HOME/android-ndk-r29` 解压到一半，或指到了 NDK 的顶层父目录），cargo 会在 `cc` 脚本处失败。
+确认：
+`ls "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android*-clang"`。
 
 ## 3. 构建
 
@@ -89,7 +96,7 @@ skyward-pack stock --config devices/xuanyuan.toml
 skyward-pack stock --config devices/xuanyuan.toml --out stock/recovery.img
 ```
 
-打包（**注意 `--kernelsu` 是本分支新增的参数**）：
+打包（**注意 `--magisk-dir` / `--magisk-alpha-dir` / `--sukisu-dir` 是本分支新增的参数**）：
 
 ```bash
 skyward-pack recovery \
@@ -100,27 +107,32 @@ skyward-pack recovery \
   --font resources/fonts/MiSansVF.ttf \
   --mono resources/fonts/KirkMono-Regular.ttf \
   --mono-license resources/fonts/KirkMono-OFL.txt \
-  --kernelsu /path/to/kernelsu.ko \
-  --out out/skyward-xuanyuan-OS4.0.5.0.XOACNXM-ksu.img
+  --magisk-dir devices/xuanyuan/magisk \
+  --magisk-alpha-dir devices/xuanyuan/magisk-alpha \
+  --sukisu-dir devices/xuanyuan/sukisu \
+  --out out/skyward-xuanyuan-OS4.0.5.0.XOACNXM-magisk.img
 ```
 
-输出形如：
+不带这几个参数就出一个不含 Magisk/SukiSU 工具的镜像。本分支的 CI 会为所有设备统一带上这三个
+参数，目录不存在时打包器自动跳过——所以只有提供了工具目录的机型（`xuanyuan`）会带上工具，
+其余机型照旧。输出形如：
 
 ```
-wrote out/skyward-xuanyuan-OS4.0.5.0.XOACNXM-ksu.img (0 bytes kernel, 54253121 bytes ramdisk, 104857600 bytes in all)
+wrote out/skyward-xuanyuan-OS4.0.5.0.XOACNXM-magisk.img (0 bytes kernel, <ramdisk> bytes, 104857600 bytes in all)
 ```
 
 `0 bytes kernel` 是正常的：vendor/stock recovery 的 ramdisk 与内核分居两个分区，这里只重打 ramdisk。
+ramdisk 比不含 Magisk 时大约多出两个通道工具的体积（各约 1.5–1.7 MB）。
 
 ## 5. 校验产物
 
 ```bash
-# 镜像里都有什么
-skyward-pack list out/skyward-xuanyuan-OS4.0.5.0.XOACNXM-ksu.img | grep skyward/
+# 镜像里都有什么：Magisk 双通道工具应各在 system/bin/magisk/ 与 system/bin/magisk-alpha/
+skyward-pack list out/skyward-xuanyuan-OS4.0.5.0.XOACNXM-magisk.img | grep 'system/bin/magisk'
 
-# 取回模块并核对，必须与构建产物一致
-skyward-pack cat out/skyward-xuanyuan-OS4.0.5.0.XOACNXM-ksu.img skyward/kernelsu.ko | sha256sum
-sha256sum /path/to/kernelsu.ko
+# 取回 Magisk 主程序并核对，必须与仓库里的一致
+skyward-pack cat out/skyward-xuanyuan-OS4.0.5.0.XOACNXM-magisk.img system/bin/magisk/magisk | sha256sum
+sha256sum devices/xuanyuan/magisk/magisk
 ```
 
 镜像尺寸应**正好等于 recovery 分区容量**（`xuanyuan` 为 `104857600` 字节）。

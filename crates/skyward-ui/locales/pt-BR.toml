@@ -615,6 +615,9 @@ mount = "Montar"
 wipe = "Limpar dados"
 relabel = "Corrigir contextos SELinux"
 filesystems = "Sistemas de arquivos"
+magisk = "Magisk"
+sukisu = "SukiSU"
+
 
 [home]
 tap_to_see_why = "Toque para ver o motivo"
@@ -1580,19 +1583,36 @@ no_usb_drive = "Nenhum drive USB"
 connect_usb_drive = "Conecte um drive USB por OTG para ver os arquivos dele aqui."
 usb_drive_format = "Use um drive USB formatado em FAT32 ou exFAT. {why}"
 
-# KernelSU: whether its kernel module is in the vendor boot image, and the
 # modules it manages.
-[kernelsu]
-title = "KernelSU"
-reading = "Reading"
-unreadable = "Couldn't read"
-not_installed = "Not installed"
-installed = "Installed"
-actions = "Actions"
-install = "Install KernelSU"
-remove = "Remove KernelSU"
-refresh = "Refresh"
-modules = "Modules"
-no_modules = "No modules"
-installing = "Writing the vendor boot image"
-removing = "Taking the module out"
+
+[magisk]
+build = "Versão"
+installed = "Instalado"
+none = "Nenhum Magisk em /data/adb"
+check = "Verificar atualizações"
+modules = "Módulos"
+no_modules = "Nenhum módulo instalado"
+on = "Ativo"
+off = "Inativo"
+next_boot = "As mudanças valem na próxima inicialização."
+install_note = "Escolha um zip do Magisk para instalar. Ele aplica patch no boot do slot do sistema e configura o Magisk em /data/adb."
+reinstall = "Reinstalar a partir de um zip"
+one_click = "Instalação com um clique"
+one_click_alpha = "Instalação com um clique (alpha)"
+new_version = "Magisk {version} mais recente disponível"
+
+
+[sukisu]
+status = "Status"
+none = "O recovery não traz a imagem do SukiSU"
+not_carried = "Esta versão não traz as imagens do SukiSU, então não pode instalá-las nem removê-las."
+expected = "A imagem foi feita para"
+running = "Este aparelho usa"
+matching = "Verificação do kernel"
+kernel_ok = "confere"
+kernel_mismatch = "não confere"
+install = "Instalar o SukiSU"
+uninstall = "Remover o SukiSU"
+refuse_note = "O kernel deste aparelho não é aquele para o qual a imagem foi feita. A gravação é recusada: a imagem traz um init_boot de outro kernel, e o aparelho pode não voltar a ligar."
+check = "Procurar atualizações"
+new_version = "Há uma versão mais nova do SukiSU {version}; recrie o init boot corrigido para usá-la"

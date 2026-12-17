@@ -480,6 +480,25 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_network_is_joined_by_itself_when_the_wlan_comes_on_without_the_page() {
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        // The WLAN comes on by itself, where its switch was left on, and
+        // the network joined last hides its name.
+        app.state.wlan = Some(Wlan::default());
+        app.wlan_joined(Saved { hidden: true, ..kept("Attic", "attic-password") });
+        app.state.wlan_on = true;
+        assert_eq!(app.resume_wlan(), vec![Effect::Wlan(true)]);
+        assert_eq!(app.state.wlan.as_ref().unwrap().power, Power::Starting);
+        // The scan the WLAN made as it came on named no network, so the
+        // one that hides its name is not in it, and none is joined by
+        // itself.
+        assert!(app.set_wlan(on(&[]), 0).is_empty(), "a scan that did not name it does not find it");
+        // A scan that names it has found it: the network joined last is
+        // asked for by itself, no page shown.
+        assert_eq!(app.set_wlan(on(&[network("Attic", -60, Security::PskSae)]), 0), vec![join("Attic", Security::PskSae, "attic-password", true)]);
+    }
+
+    #[test]
     fn a_network_the_user_chooses_is_not_overtaken_by_one_kept() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Home, W, H, PPD);

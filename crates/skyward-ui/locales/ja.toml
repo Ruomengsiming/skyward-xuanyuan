@@ -605,6 +605,9 @@ mount = "マウント"
 wipe = "データを消去"
 relabel = "SELinux コンテキストを修復"
 filesystems = "ファイルシステム"
+magisk = "Magisk"
+sukisu = "SukiSU"
+
 
 [home]
 tap_to_see_why = "タップして原因を表示"
@@ -1552,19 +1555,36 @@ no_usb_drive = "USB ドライブなし"
 connect_usb_drive = "OTG で USB ドライブを接続すると、ここにファイルが表示されます。"
 usb_drive_format = "FAT32 または exFAT でフォーマットした USB ドライブを使用してください。{why}"
 
-# KernelSU: whether its kernel module is in the vendor boot image, and the
 # modules it manages.
-[kernelsu]
-title = "KernelSU"
-reading = "Reading"
-unreadable = "Couldn't read"
-not_installed = "Not installed"
-installed = "Installed"
-actions = "Actions"
-install = "Install KernelSU"
-remove = "Remove KernelSU"
-refresh = "Refresh"
-modules = "Modules"
-no_modules = "No modules"
-installing = "Writing the vendor boot image"
-removing = "Taking the module out"
+
+[magisk]
+build = "ビルド"
+installed = "インストール済み"
+none = "/data/adb に Magisk はありません"
+check = "更新を確認"
+modules = "モジュール"
+no_modules = "インストールされたモジュールはありません"
+on = "オン"
+off = "オフ"
+next_boot = "変更は次のシステム起動時に有効になります。"
+install_note = "インストールする Magisk zip を選択します。システムスロットのブートにパッチを当て、/data/adb に Magisk を設定します。"
+reinstall = "zip から再インストール"
+one_click = "ワンタップでインストール"
+one_click_alpha = "ワンタップでインストール（Alpha）"
+new_version = "新しい Magisk {version} が利用可能です"
+
+
+[sukisu]
+status = "状態"
+none = "リカバリには SukiSU のイメージがありません"
+not_carried = "このビルドには SukiSU イメージが同梱されていないため、インストールも削除もできません。"
+expected = "イメージ対応カーネル"
+running = "この端末のカーネル"
+matching = "カーネル確認"
+kernel_ok = "一致します"
+kernel_mismatch = "不一致です"
+install = "SukiSU をインストール"
+uninstall = "SukiSU を削除"
+refuse_note = "この端末のカーネルは、イメージが対応するカーネルではありません。書き込みは拒否されます。別のカーネル向けの init_boot を書き込むと起動しなくなることがあります。"
+check = "アップデートを確認"
+new_version = "新しい SukiSU {version} が利用可能です。使うにはパッチ適用済み init boot を再構築してください"

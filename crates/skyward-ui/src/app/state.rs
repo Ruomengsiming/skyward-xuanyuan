@@ -16,27 +16,6 @@ pub enum Missing {
     Details,
 }
 
-/// KernelSU as the phone has it: whether its kernel module is in the
-/// vendor boot image, to load as the phone starts, and the modules it
-/// manages.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KernelSu {
-    /// The bytes of the module the vendor boot image carries, or none when
-    /// it carries none.
-    pub module: Option<usize>,
-    /// The modules KernelSU manages, by their names.
-    pub modules: Vec<skyward_kernelsu::Module>,
-}
-
-/// Work on KernelSU under way, or how it last ended.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KernelSuJob {
-    /// The module is being written into the vendor boot image.
-    Installing,
-    /// The module is being taken out of it.
-    Removing,
-}
-
 /// Choices the pages show and the user changes, and where installing
 /// stands.
 #[derive(Clone, Debug, PartialEq)]
@@ -285,11 +264,15 @@ pub struct State {
     pub skyward_job: Option<SkywardJob>,
     /// How fast data went over the network joined in the last second.
     pub traffic: Traffic,
-    /// KernelSU, as the runtime last read it, or why it could not; none
-    /// until it has.
-    pub kernelsu: Option<Result<KernelSu, String>>,
-    /// Work on KernelSU under way.
-    pub kernelsu_job: Option<KernelSuJob>,
+    /// What the recovery read of Magisk under /data/adb, once asked.
+    pub magisk: Option<Result<MagiskInfo, String>>,
+    /// How far asking Magisk's channel has come.
+    pub magisk_check: MagiskCheck,
+    /// What the recovery carries of SukiSU, and what the phone runs,
+    /// once asked.
+    pub sukisu: Option<Result<SukiSUInfo, String>>,
+    /// How far asking SukiSU-Nova's releases for a newer build has come.
+    pub sukisu_check: SukiSUCheck,
 }
 
 impl Default for State {
@@ -398,8 +381,10 @@ impl Default for State {
             skyward_check: SkywardCheck::Idle,
             skyward_job: None,
             traffic: Traffic::default(),
-            kernelsu: None,
-            kernelsu_job: None,
+            magisk: None,
+            magisk_check: MagiskCheck::Idle,
+            sukisu: None,
+            sukisu_check: SukiSUCheck::Idle,
         }
     }
 }

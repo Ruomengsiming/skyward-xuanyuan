@@ -1589,6 +1589,9 @@ pub enum Trail<'a> {
     /// Right-aligned grey text with no chevron (read-only information).
     Text(&'a str),
     Switch(bool),
+    /// A switch, and the round button beside it that takes the row's subject
+    /// away, as a Magisk module's row shows it.
+    SwitchRemove(bool),
     Badge(&'a str),
     Check(bool),
     /// A value in grey, then the check of a choice; its room left empty on
@@ -1717,6 +1720,7 @@ fn layout(c: &Canvas, t: &Theme, f: &Fonts, r: &Row) -> Layout {
         Trail::Value(_) => m.chevron_inset + m.chevron_w + m.value_gap * 2.0,
         Trail::Text(_) => m.inner + m.value_gap,
         Trail::Switch(_) => m.inner + m.switch_w + m.value_gap,
+        Trail::SwitchRemove(_) => m.inner + m.switch_w + m.value_gap + m.dp(ROUND_D) + m.value_gap,
         Trail::Badge(_) => m.inner + m.badge_w + m.value_gap,
         Trail::Check(_) => m.inner + m.dp(24.0) + m.value_gap,
         Trail::CheckValue(..) => m.inner + m.dp(24.0) + m.value_gap * 2.0,
@@ -1850,15 +1854,14 @@ fn draw_row(c: &mut Canvas, t: &Theme, f: &Fonts, r: &Row, lay: &Layout, top: f3
             }
             lay.draw_value(c, t, f, right - m.inner - m.dp(24.0) - m.value_gap, cy, tone.value);
         }
+        Trail::SwitchRemove(on) => {
+            let round = round_button(t, Rect::new(card_x, top, right - card_x, lay.h));
+            round_mark(c, t, round, tone);
+            switch(c, t, round.x - m.value_gap, cy, on);
+        }
         Trail::Network { locked } => {
             let round = round_button(t, Rect::new(card_x, top, right - card_x, lay.h));
-            let (rcx, rcy, rr) = (round.x + round.w / 2.0, round.y + round.h / 2.0, round.w / 2.0);
-            c.fill_circle(rcx, rcy, rr, tone.round);
-            let (w, h, sw) = (m.dp(ROUND_MARK_W), m.dp(ROUND_MARK_H), m.dp(ROUND_MARK_STROKE));
-            let x0 = rcx - w / 2.0 + sw / 2.0;
-            let x1 = rcx + w / 2.0 - sw / 2.0;
-            c.line(x0, rcy - h / 2.0 + sw / 2.0, x1, rcy, sw, tone.round_mark);
-            c.line(x1, rcy, x0, rcy + h / 2.0 - sw / 2.0, sw, tone.round_mark);
+            round_mark(c, t, round, tone);
             if locked {
                 padlock(c, round.x - m.dp(LOCK_GAP + LOCK_W / 2.0), cy, m.dp(LOCK_H), tone.value);
             }
@@ -1992,11 +1995,25 @@ fn tick(c: &mut Canvas, t: &Theme, cx: f32, cy: f32, color: Rgba) {
     c.line(b.0, b.1, z.0, z.1, sw, color);
 }
 
-/// The round button at the end of a WLAN network's row `row`, which opens
-/// the network's details apart from the row.
+/// The round button at the end of a row `row`, which opens the row's
+/// subject apart from the row — a WLAN network's details, or a Magisk
+/// module's removal, as the row's own place for it.
 pub fn round_button(t: &Theme, row: Rect) -> Rect {
     let d = t.m.dp(ROUND_D);
     Rect::new(row.x + row.w - t.m.inner - d, row.y + row.h / 2.0 - d / 2.0, d, d)
+}
+
+/// The round button's mark in the row's `round` place: a disc and the
+/// stroke through it, as a row's details or removal button shows it.
+fn round_mark(c: &mut Canvas, t: &Theme, round: Rect, tone: &Tone) {
+    let m = &t.m;
+    let (rcx, rcy, rr) = (round.x + round.w / 2.0, round.y + round.h / 2.0, round.w / 2.0);
+    c.fill_circle(rcx, rcy, rr, tone.round);
+    let (w, h, sw) = (m.dp(ROUND_MARK_W), m.dp(ROUND_MARK_H), m.dp(ROUND_MARK_STROKE));
+    let x0 = rcx - w / 2.0 + sw / 2.0;
+    let x1 = rcx + w / 2.0 - sw / 2.0;
+    c.line(x0, rcy - h / 2.0 + sw / 2.0, x1, rcy, sw, tone.round_mark);
+    c.line(x1, rcy, x0, rcy + h / 2.0 - sw / 2.0, sw, tone.round_mark);
 }
 
 // What a WLAN network's row holds, as the stock WLAN page lays it out, in

@@ -122,9 +122,12 @@ pub(super) fn tap_button(app: &mut App, f: &Fonts, i: &DeviceInfo, now: u64) -> 
 }
 
 /// `screen` opened from the home page, so there is a page to go back
-/// to.
+/// to. The screens under Advanced open from its page.
 pub(super) fn opened(screen: Screen, f: &Fonts, i: &DeviceInfo) -> App {
     let mut app = App::new(Screen::Home, W, H, PPD);
+    if matches!(screen, Screen::Magisk | Screen::SukiSU) {
+        tap(&mut app, f, i, Action::Open(Screen::Advanced));
+    }
     tap(&mut app, f, i, Action::Open(screen));
     app
 }

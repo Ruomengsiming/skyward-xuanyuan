@@ -610,6 +610,9 @@ mount = "Bağla"
 wipe = "Verileri temizle"
 relabel = "SELinux bağlamlarını düzelt"
 filesystems = "Dosya sistemleri"
+magisk = "Magisk"
+sukisu = "SukiSU"
+
 
 [home]
 tap_to_see_why = "Nedenini görmek için dokunun"
@@ -1566,19 +1569,36 @@ no_usb_drive = "USB bellek yok"
 connect_usb_drive = "Dosyalarını burada görmek için OTG ile bir USB bellek bağlayın."
 usb_drive_format = "FAT32 veya exFAT olarak biçimlendirilmiş bir USB bellek kullanın. {why}"
 
-# KernelSU: whether its kernel module is in the vendor boot image, and the
 # modules it manages.
-[kernelsu]
-title = "KernelSU"
-reading = "Reading"
-unreadable = "Couldn't read"
-not_installed = "Not installed"
-installed = "Installed"
-actions = "Actions"
-install = "Install KernelSU"
-remove = "Remove KernelSU"
-refresh = "Refresh"
-modules = "Modules"
-no_modules = "No modules"
-installing = "Writing the vendor boot image"
-removing = "Taking the module out"
+
+[magisk]
+build = "Sürüm"
+installed = "Yüklü"
+none = "/data/adb altında Magisk yok"
+check = "Güncelleştirmeleri denetle"
+modules = "Modüller"
+no_modules = "Yüklü modül yok"
+on = "Açık"
+off = "Kapalı"
+next_boot = "Değişiklikler bir sonraki sistem açılışında geçerli olur."
+install_note = "Kurulacak bir Magisk zip secin. Sistem yuvasinin boot yamasini uygular ve Magiski /data/adb altinda kurar."
+reinstall = "Zip dosyasından yeniden yükle"
+one_click = "Tek tıkla kur"
+one_click_alpha = "Tek tıkla kur (alpha)"
+new_version = "Daha yeni Magisk {version} var"
+
+
+[sukisu]
+status = "Durum"
+none = "Kurtarma görüntüsü SukiSU imgesini içermiyor"
+not_carried = "Bu sürüm SukiSU görsellerini taşımıyor, bu yüzden kuramaz ya da kaldıramaz."
+expected = "Görsel bu çekirdek için yapıldı"
+running = "Bu telefon şu çekirdekte"
+matching = "Çekirdek denetimi"
+kernel_ok = "uyuşuyor"
+kernel_mismatch = "uyuşmuyor"
+install = "SukiSU'yu kur"
+uninstall = "SukiSU'yu kaldır"
+refuse_note = "Bu telefonun çekirdeği, imgenin yapıldığı çekirdek değil. Yazma reddedilir: görüntü başka bir çekirdek için hazırlanmış bir init_boot içerir ve telefon yeniden açılmayabilir."
+check = "Güncellemeleri denetle"
+new_version = "Daha yeni bir SukiSU sürümü var {version}; kullanmak için yamalı init boot'u yeniden derleyin"

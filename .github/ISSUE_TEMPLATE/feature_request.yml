@@ -6,9 +6,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Write the title in English, as `Feature: what you want to do`, for example `Feature: disable and uninstall KernelSU / Magisk modules one by one`.
+        Write the title in English, as `Feature: what you want to do`, for example `Feature: disable and uninstall Magisk modules one by one`.
 
-        标题请用英文，格式为 `Feature: what you want to do`，例如 `Feature: disable and uninstall KernelSU / Magisk modules one by one`。
+        标题请用英文，格式为 `Feature: what you want to do`，例如 `Feature: disable and uninstall Magisk modules one by one`。
   - type: textarea
     id: want
     attributes:

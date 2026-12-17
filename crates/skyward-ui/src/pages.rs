@@ -2,7 +2,8 @@ use crate::app::{
     Action, BackupAt, BackupEnd, BackupField, BackupJob, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
     FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keep, Keys, LeftOut, LeftOutWhy, Log,
     Menu, Missing, Part, Pick, Place, Region, Rows,
-    KernelSuJob,
+    MagiskCheck, MagiskChannel,
+    SukiSUCheck,
     Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Wipe,
     ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, LOGS, MEDIA_PART, SCREEN_OFF, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, slider_place, starting,
 };
@@ -105,7 +106,8 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::FontLicense => font_license(cx),
         Screen::Slot => slot(cx),
         Screen::Systems => systems(cx),
-        Screen::KernelSu => kernelsu(cx),
+        Screen::Magisk => magisk(cx),
+        Screen::SukiSU => sukisu(cx),
         Screen::Fastboot => fastboot(cx),
         Screen::Erase => erase(cx),
         Screen::CantStart => cant_start(cx),
@@ -320,10 +322,9 @@ pub fn home_with_active(cx: &Ctx, active: Option<Screen>) -> Frame {
     out.extend(hits(&tools.rows, &tool_screens.map(Action::Open)));
     y = tools.bottom + t.m.card_gap;
     let target = l.pick(REBOOT_TARGETS[cx.state.reboot].0);
-    let system_screens = [Screen::KernelSu, Screen::Wipe, Screen::Advanced, Screen::Settings, Screen::Reboot];
+    let system_screens = [Screen::Wipe, Screen::Advanced, Screen::Settings, Screen::Reboot];
     let system_active = active.and_then(|a| system_screens.iter().position(|&s| s == a));
     let system = widgets::list_active(&mut c, t, f, y, &[
-        Row::new(l.pick(texts::kernelsu::TITLE)).icon(PURPLE, Icon::Shield),
         Row::new(l.pick(texts::page::WIPE)).icon(RED, Icon::Wipe),
         Row::new(l.pick(texts::page::ADVANCED)).icon(SLATE, Icon::More),
         Row::new(l.pick(texts::page::SETTINGS)).icon(SLATE, Icon::Gear),
@@ -450,79 +451,192 @@ pub fn screen_off(cx: &Ctx) -> Frame {
     Frame::new(t, c, hits(&times.rows, &picks), l.pick(texts::page::SCREEN_TIMEOUT), top)
 }
 
-/// KernelSU: whether its kernel module is in the vendor boot image, the
-/// modules it manages, and what can be done with them.
-pub fn kernelsu(cx: &Ctx) -> Frame {
+/// SukiSU as the recovery carries it: the init boot it patched, what
+/// kernel that image is for, and what the phone runs. Installing is
+/// refused when the phone's kernel is not the one the image is built for.
+pub fn sukisu(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let mut c = long_page(cx);
     let mut out = Vec::new();
     let top = t.m.content_top;
-
-    let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::kernelsu::TITLE));
-    // A write under way says what it is doing; otherwise the page says what
-    // the vendor boot image holds, or why it could not be read.
-    let status: Option<String> = match (&s.kernelsu_job, &s.kernelsu) {
-        (Some(KernelSuJob::Installing), _) => Some(l.pick(texts::kernelsu::INSTALLING).to_string()),
-        (Some(KernelSuJob::Removing), _) => Some(l.pick(texts::kernelsu::REMOVING).to_string()),
-        (None, Some(Ok(ks))) => Some(match ks.module {
-            Some(bytes) => format!("{} · {}", l.pick(texts::kernelsu::INSTALLED), fmt::bytes(bytes as u64)),
-            None => l.pick(texts::kernelsu::NOT_INSTALLED).to_string(),
-        }),
-        _ => None,
-    };
-    let why = match (&s.kernelsu_job, &s.kernelsu) {
-        (None, Some(Err(why))) => Some(why),
-        _ => None,
-    };
-    let line = match (&status, why) {
-        (Some(status), _) => status.as_str(),
-        (None, Some(_)) => l.pick(texts::kernelsu::UNREADABLE),
-        (None, None) => l.pick(texts::kernelsu::READING),
-    };
-    let list = widgets::list(&mut c, t, f, y, &[Row::new(line).trail(Trail::None)]);
-    let mut y = list.bottom;
-    if let Some(why) = why {
-        y = widgets::footnote(&mut c, t, f, y, why);
-    }
-
-    // Nothing is asked of the phone while a write is under way, and a module
-    // is offered only once the image could be read: a write it cannot read
-    // is one it cannot change.
-    if s.kernelsu_job.is_none() {
-        let mut actions = Vec::new();
-        let mut picks = Vec::new();
-        match &s.kernelsu {
-            Some(Ok(ks)) if ks.module.is_some() => {
-                actions.push(Row::new(l.pick(texts::kernelsu::REMOVE)).icon(RED, Icon::Wipe));
-                picks.push(Action::KernelSuRemove);
-            }
-            Some(Ok(_)) => {
-                actions.push(Row::new(l.pick(texts::kernelsu::INSTALL)).icon(GREEN, Icon::Install));
-                picks.push(Action::KernelSuInstall);
-            }
-            _ => {}
+    let title = l.pick(texts::page::SUKISU);
+    let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::sukisu::STATUS));
+    let info = match &s.sukisu {
+        Some(Ok(info)) => info,
+        Some(Err(why)) => {
+            widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::sukisu::NONE)).trail(Trail::None)]);
+            widgets::footnote(&mut c, t, f, y + t.m.dp(72.0), why);
+            return Frame::new(t, c, out, title, top);
         }
-        actions.push(Row::new(l.pick(texts::kernelsu::REFRESH)).icon(SLATE, Icon::Gear));
-        picks.push(Action::KernelSuRefresh);
-        y = widgets::section(&mut c, t, f, y, l.pick(texts::kernelsu::ACTIONS));
-        let doing = widgets::list(&mut c, t, f, y, &actions);
-        out.extend(hits(&doing.rows, &picks));
-        y = doing.bottom;
+        None => return Frame::new(t, c, out, title, top),
+    };
+    // The recovery carries the images to install with and to put back.
+    if !info.usable() {
+        let none = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::sukisu::NONE)).icon(GREEN, Icon::Install).trail(Trail::Arrow)]);
+        let note = widgets::footnote(&mut c, t, f, none.bottom, l.pick(texts::sukisu::NOT_CARRIED));
+        return Frame::new(t, fit(c, t, note), out, title, top);
     }
-
-    if let Some(Ok(ks)) = &s.kernelsu {
-        y = widgets::section(&mut c, t, f, y, l.pick(texts::kernelsu::MODULES));
-        if ks.modules.is_empty() {
-            widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::kernelsu::NO_MODULES)).trail(Trail::None)]);
-        } else {
-            let rows: Vec<Row> = ks.modules.iter().map(|m| Row::new(&m.name).subtitle(&m.version).trail(Trail::Switch(m.loaded()))).collect();
-            let list = widgets::list(&mut c, t, f, y, &rows);
-            let toggle: Vec<Action> = (0..ks.modules.len()).map(Action::KernelSuToggle).collect();
-            out.extend(hits(&list.rows, &toggle));
+    // The kernel the image is for, the one the phone runs, and whether
+    // they are the same: the check installing makes before writing.
+    let status = if info.kernel_matches() {
+        l.pick(texts::sukisu::KERNEL_OK).to_string()
+    } else {
+        l.pick(texts::sukisu::KERNEL_MISMATCH).to_string()
+    };
+    let rows = vec![
+        Row::new(l.pick(texts::sukisu::EXPECTED)).trail(Trail::Value(&info.expected_kernel)),
+        Row::new(l.pick(texts::sukisu::RUNNING)).trail(Trail::Value(&info.kernel)),
+        Row::new(l.pick(texts::sukisu::MATCHING)).trail(Trail::Value(&status)),
+    ];
+    let y = widgets::list(&mut c, t, f, y, &rows).bottom;
+    let actions = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[
+            Row::new(l.pick(texts::sukisu::INSTALL)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
+            Row::new(l.pick(texts::sukisu::UNINSTALL)).icon(RED, Icon::Install).trail(Trail::Arrow),
+        ],
+    );
+    out.extend(hits(&actions.rows, &[Action::InstallSukiSU, Action::UninstallSukiSU]));
+    // Asking SukiSU-Nova's releases for a newer build, as the page does.
+    // A newer release is not downloaded as it is: the image is the phone's
+    // own init boot patched with it, so it must be baked again first.
+    let after = match &s.sukisu_check {
+        SukiSUCheck::Asking => widgets::list(&mut c, t, f, actions.bottom, &[Row::new(l.pick(texts::update::CHECKING)).trail(Trail::None)]).bottom,
+        SukiSUCheck::Answered(newest) => {
+            let (title, detail) = if newest.newer {
+                (texts::sukisu::new_version(l, &newest.version), newest.url.clone())
+            } else {
+                (l.pick(texts::update::UP_TO_DATE).to_string(), newest.version.clone())
+            };
+            widgets::list(&mut c, t, f, actions.bottom, &[Row::new(&title).icon(GREEN, Icon::Install).subtitle(&detail).trail(Trail::None)]).bottom
         }
+        other => {
+            let mut row = Row::new(l.pick(texts::sukisu::CHECK));
+            if !s.online() {
+                row = row.subtitle(l.pick(texts::update::WLAN_FIRST));
+            }
+            let check = widgets::list(&mut c, t, f, actions.bottom, &[row]);
+            out.extend(hits(&check.rows, &[Action::CheckSukiSU]));
+            match other {
+                SukiSUCheck::Failed(why) => widgets::footnote(&mut c, t, f, check.bottom, why),
+                _ => check.bottom,
+            }
+        }
+    };
+    let bottom = if info.kernel_matches() {
+        after
+    } else {
+        widgets::footnote(&mut c, t, f, after, l.pick(texts::sukisu::REFUSE_NOTE))
+    };
+    Frame::new(t, c, out, title, bottom)
+}
+/// Magisk under /data/adb: the build the system carries, whether its
+/// channel has a newer one, and the modules with a switch each.
+pub fn magisk(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let title = l.pick(texts::page::MAGISK);
+    let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::magisk::BUILD));
+    let info = match &s.magisk {
+        Some(Ok(info)) => info,
+        Some(Err(why)) => {
+            widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::magisk::NONE)).trail(Trail::None)]);
+            widgets::footnote(&mut c, t, f, y + t.m.dp(72.0), why);
+            return Frame::new(t, c, out, title, top);
+        }
+        None => return Frame::new(t, c, out, title, top),
+    };
+    // No Magisk yet: offer the zip that installs it, as TWRP does.
+    if !info.installed() {
+        let none = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::magisk::NONE)).icon(GREEN, Icon::Install).trail(Trail::Arrow)]);
+        out.extend(hits(&none.rows, &[Action::Open(Screen::Choose(Place::Storage))]));
+        let note = widgets::footnote(&mut c, t, f, none.bottom, l.pick(texts::magisk::INSTALL_NOTE));
+        return Frame::new(t, fit(c, t, note), out, title, top);
     }
-
-    Frame::new(t, c, out, l.pick(texts::kernelsu::TITLE), top)
+    // Installed: show the build, offer one-click install over it and a zip.
+    let build = vec![Row::new(l.pick(texts::magisk::INSTALLED)).trail(Trail::Value(&info.version))];
+    let y = widgets::list(&mut c, t, f, y, &build).bottom;
+    let actions = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[
+            Row::new(l.pick(texts::magisk::ONE_CLICK)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
+            Row::new(l.pick(texts::magisk::ONE_CLICK_ALPHA)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
+            Row::new(l.pick(texts::magisk::REINSTALL)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
+        ],
+    );
+    out.extend(hits(
+        &actions.rows,
+        &[
+            Action::InstallMagisk(MagiskChannel::Stable),
+            Action::InstallMagisk(MagiskChannel::Alpha),
+            Action::Open(Screen::Choose(Place::Storage)),
+        ],
+    ));
+    let y = actions.bottom;
+    // Asking the channel for a newer build, as the Skyward page does.
+    let y = match &s.magisk_check {
+        MagiskCheck::Asking => widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::update::CHECKING)).trail(Trail::None)]).bottom,
+        MagiskCheck::Answered(newest) => {
+            let (title, detail) = match newest.newer {
+                true => (texts::magisk::new_version(l, &newest.version), newest.url.clone()),
+                false => (l.pick(texts::update::UP_TO_DATE).to_string(), newest.version.clone()),
+            };
+            widgets::list(&mut c, t, f, y, &[Row::new(&title).icon(GREEN, Icon::Install).subtitle(&detail).trail(Trail::None)]).bottom
+        }
+        other => {
+            let mut row = Row::new(l.pick(texts::magisk::CHECK));
+            if !s.online() {
+                row = row.subtitle(l.pick(texts::update::WLAN_FIRST));
+            }
+            let check = widgets::list(&mut c, t, f, y, &[row]);
+            out.extend(hits(&check.rows, &[Action::CheckMagisk]));
+            match other {
+                MagiskCheck::Failed(why) => widgets::footnote(&mut c, t, f, check.bottom, why),
+                _ => check.bottom,
+            }
+        }
+    };
+    let y = widgets::section(&mut c, t, f, y, l.pick(texts::magisk::MODULES));
+    if info.modules.is_empty() {
+        let none = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::magisk::NO_MODULES)).trail(Trail::None)]);
+        return Frame::new(t, c, out, title, none.bottom);
+    }
+    let details: Vec<String> = info
+        .modules
+        .iter()
+        .map(|m| {
+            let state = match m.enabled {
+                true => l.pick(texts::magisk::ON),
+                false => l.pick(texts::magisk::OFF),
+            };
+            format!("{} · {}", m.version, state)
+        })
+        .collect();
+    let rows: Vec<Row> = info
+        .modules
+        .iter()
+        .zip(&details)
+        .map(|(m, detail)| Row::new(&m.name).subtitle(detail).trail(Trail::SwitchRemove(m.enabled)))
+        .collect();
+    let list = widgets::list(&mut c, t, f, y, &rows);
+    for (i, module) in info.modules.iter().enumerate() {
+        out.push(Hit {
+            rect: list.rows[i],
+            action: Action::MagiskEnabled { index: i, enabled: !module.enabled },
+        });
+        // The row's round button asks Magisk to take the module away.
+        out.push(Hit { rect: widgets::round_button(t, list.rows[i]), action: Action::MagiskRemove(i) });
+    }
+    let y = widgets::footnote(&mut c, t, f, list.bottom, l.pick(texts::magisk::NEXT_BOOT));
+    Frame::new(t, fit(c, t, y), out, title, top)
 }
 
 /// Mount manager: the slot's partitions, each with a switch to mount it
@@ -2386,6 +2500,8 @@ pub fn advanced(cx: &Ctx) -> Frame {
     let mut c = page(cx);
     let top = t.m.content_top;
     let tools = widgets::list(&mut c, t, f, top, &[
+        Row::new(l.pick(texts::page::MAGISK)).icon(GREEN, Icon::Shield),
+        Row::new(l.pick(texts::page::SUKISU)).icon(GREEN, Icon::Shield),
         Row::new(l.pick(texts::page::FILES)).icon(BLUE, Icon::Folder),
         Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal),
         Row::new(l.pick(texts::page::RELABEL)).icon(PURPLE, Icon::Shield),
@@ -2394,6 +2510,8 @@ pub fn advanced(cx: &Ctx) -> Frame {
         Row::new(l.pick(texts::page::UPDATE)).icon(GREEN, Icon::Layers).trail(Trail::Value(update_value(cx))),
     ]);
     let out = hits(&tools.rows, &[
+        Action::Open(Screen::Magisk),
+        Action::Open(Screen::SukiSU),
         Action::Open(Screen::Files),
         Action::Open(Screen::Terminal),
         Action::Open(Screen::Relabel),

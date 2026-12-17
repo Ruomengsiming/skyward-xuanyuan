@@ -26,6 +26,7 @@ pub mod theme;
 pub mod widgets;
 
 pub use app::App;
+pub use app::MagiskChannel;
 pub use canvas::Canvas;
 pub use color::Rgba;
 pub use font::Fonts;

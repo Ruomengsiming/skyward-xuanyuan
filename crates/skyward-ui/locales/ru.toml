@@ -620,6 +620,9 @@ mount = "Монтирование"
 wipe = "Очистка данных"
 relabel = "Исправить контексты SELinux"
 filesystems = "Файловые системы"
+magisk = "Magisk"
+sukisu = "SukiSU"
+
 
 [home]
 tap_to_see_why = "Нажмите, чтобы узнать причину"
@@ -1594,19 +1597,36 @@ no_usb_drive = "Нет USB-накопителя"
 connect_usb_drive = "Подключите USB-накопитель через OTG, чтобы увидеть здесь его файлы."
 usb_drive_format = "Используйте USB-накопитель, отформатированный в FAT32 или exFAT. {why}"
 
-# KernelSU: whether its kernel module is in the vendor boot image, and the
 # modules it manages.
-[kernelsu]
-title = "KernelSU"
-reading = "Reading"
-unreadable = "Couldn't read"
-not_installed = "Not installed"
-installed = "Installed"
-actions = "Actions"
-install = "Install KernelSU"
-remove = "Remove KernelSU"
-refresh = "Refresh"
-modules = "Modules"
-no_modules = "No modules"
-installing = "Writing the vendor boot image"
-removing = "Taking the module out"
+
+[magisk]
+build = "Сборка"
+installed = "Установлена"
+none = "Magisk в /data/adb нет"
+check = "Проверить обновления"
+modules = "Модули"
+no_modules = "Модули не установлены"
+on = "Вкл"
+off = "Выкл"
+next_boot = "Изменения вступят в силу при следующей загрузке."
+install_note = "Выберите zip-файл Magisk для установки. Он патчит boot системного слота и настраивает Magisk в /data/adb."
+reinstall = "Переустановить из zip"
+one_click = "Установка в один клик"
+one_click_alpha = "Установка в один клик (alpha)"
+new_version = "Доступна более новая Magisk {version}"
+
+
+[sukisu]
+status = "Состояние"
+none = "В recovery нет образа SukiSU"
+not_carried = "Эта версия не содержит образы SukiSU, поэтому установить или удалить их нельзя."
+expected = "Образ собран под ядро"
+running = "Это устройство работает на ядре"
+matching = "Проверка ядра"
+kernel_ok = "совпадает"
+kernel_mismatch = "не совпадает"
+install = "Установить SukiSU"
+uninstall = "Удалить SukiSU"
+refuse_note = "Ядро этого устройства не то, под которое собран образ. Запись будет отклонена: в образе init_boot для другого ядра, и устройство может не включиться."
+check = "Проверить обновления"
+new_version = "Доступна более новая версия SukiSU {version}; пересоберите исправленный init boot, чтобы использовать её"

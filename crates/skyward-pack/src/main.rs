@@ -68,11 +68,20 @@ enum Cmd {
         /// The monospaced typeface's licence, which goes with it.
         #[arg(long)]
         mono_license: PathBuf,
-        /// KernelSU's kernel module built for the device's kernel, which the
-        /// KernelSU page writes into the vendor boot image; left out, the
-        /// image carries none.
+        /// A folder of Magisk's boot-patch tools (magiskboot, magiskinit,
+        /// boot_patch.sh, …), added under system/bin/magisk/ so the Magisk
+        /// page can install Magisk without a zip.
         #[arg(long)]
-        kernelsu: Option<PathBuf>,
+        magisk_dir: Option<PathBuf>,
+        /// The same, for Magisk Alpha, added under
+        /// system/bin/magisk-alpha/.
+        #[arg(long)]
+        magisk_alpha_dir: Option<PathBuf>,
+        /// A folder of the SukiSU images the recovery installs with: the
+        /// already-patched init boot and the stock one to put back, added
+        /// under system/bin/sukisu/.
+        #[arg(long)]
+        sukisu_dir: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -130,7 +139,7 @@ fn main() -> Result<()> {
             img.kernel = BootImage::read(&kernel)?.kernel;
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, kernelsu, out } => {
+        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, magisk_dir, magisk_alpha_dir, sukisu_dir, out } => {
             let size = partition_size(&stock)?;
             let mut img = BootImage::read(&stock)?;
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
@@ -160,11 +169,52 @@ fn main() -> Result<()> {
                 rd.add(paths::TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
             }
             rd.add(paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
-            // KernelSU's kernel module, which its page writes into the
-            // phone's vendor boot image; it is the phone's own kernel it was
-            // built for.
-            if let Some(kernelsu) = &kernelsu {
-                rd.add(paths::KERNELSU, 0o644, read(kernelsu)?)?;
+            // Magisk's boot-patch tools, so the recovery can install Magisk
+            // without a zip: the Magisk page runs boot_patch.sh against a
+            // copy of the system slot's init boot.
+            for (dir, prefix) in [
+                (magisk_dir.as_deref(), paths::MAGISK),
+                (magisk_alpha_dir.as_deref(), paths::MAGISK_ALPHA),
+            ] {
+                let Some(dir) = dir else { continue };
+                // A device whose tools are not bundled leaves the folder out,
+                // as if the flag had not been given.
+                let files = match std::fs::read_dir(dir) {
+                    Ok(files) => files,
+                    Err(_) => continue,
+                };
+                let mut files: Vec<_> = files.collect::<Result<Vec<_>, _>>()?;
+                files.sort_by_key(|e| e.file_name());
+                for entry in files {
+                    if !entry.file_type()?.is_file() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let mode = if matches!(name.as_str(), "magiskboot" | "magiskinit" | "magisk" | "init-ld" | "boot_patch.sh" | "util_functions.sh") {
+                        0o755
+                    } else {
+                        0o644
+                    };
+                    rd.add(&format!("{prefix}/{name}"), mode, std::fs::read(entry.path())?)?;
+                }
+            }
+            // SukiSU's images, so the recovery can install it in one step
+            // and take it out again: the patched init boot, and the stock
+            // one it was built from, both under system/bin/sukisu/.
+            if let Some(dir) = sukisu_dir.as_deref() {
+                // A device whose images are not bundled leaves the folder out,
+                // as if the flag had not been given.
+                if let Ok(files) = std::fs::read_dir(dir) {
+                    let mut files: Vec<_> = files.collect::<Result<Vec<_>, _>>()?;
+                    files.sort_by_key(|e| e.file_name());
+                    for entry in files {
+                        if !entry.file_type()?.is_file() {
+                            continue;
+                        }
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        rd.add(&format!("{}/{name}", paths::SUKISU), 0o644, std::fs::read(entry.path())?)?;
+                    }
+                }
             }
             // On an unlocked device adbd keeps root when ro.secure is 0 and
             // lets any computer in without authorization when ro.adb.secure is

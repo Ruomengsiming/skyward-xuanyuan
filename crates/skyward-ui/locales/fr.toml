@@ -615,6 +615,9 @@ mount = "Montage"
 wipe = "Effacer les données"
 relabel = "Corriger les contextes SELinux"
 filesystems = "Systèmes de fichiers"
+magisk = "Magisk"
+sukisu = "SukiSU"
+
 
 [home]
 tap_to_see_why = "Appuyez pour voir pourquoi"
@@ -1580,19 +1583,36 @@ no_usb_drive = "Aucune clé USB"
 connect_usb_drive = "Connectez une clé USB via OTG pour voir ses fichiers ici."
 usb_drive_format = "Utilisez une clé USB formatée en FAT32 ou exFAT. {why}"
 
-# KernelSU: whether its kernel module is in the vendor boot image, and the
 # modules it manages.
-[kernelsu]
-title = "KernelSU"
-reading = "Reading"
-unreadable = "Couldn't read"
-not_installed = "Not installed"
-installed = "Installed"
-actions = "Actions"
-install = "Install KernelSU"
-remove = "Remove KernelSU"
-refresh = "Refresh"
+
+[magisk]
+build = "Version"
+installed = "Installé"
+none = "Pas de Magisk sous /data/adb"
+check = "Vérifier les mises à jour"
 modules = "Modules"
-no_modules = "No modules"
-installing = "Writing the vendor boot image"
-removing = "Taking the module out"
+no_modules = "Aucun module installé"
+on = "Activé"
+off = "Désactivé"
+next_boot = "Les changements prennent effet au prochain démarrage."
+install_note = "Choisir une zip Magisk a installer. Elle patche le boot du slot systeme et installe Magisk sous /data/adb."
+reinstall = "Réinstaller depuis une zip"
+one_click = "Installation en un clic"
+one_click_alpha = "Installation en un clic (alpha)"
+new_version = "Magisk {version} plus récente disponible"
+
+
+[sukisu]
+status = "État"
+none = "Le récupérateur ne contient pas d'image SukiSU"
+not_carried = "Cette version n'apporte pas les images SukiSU, elle ne peut donc ni installer ni supprimer."
+expected = "Image construite pour"
+running = "Ce téléphone exécute"
+matching = "Vérification du noyau"
+kernel_ok = "conforme"
+kernel_mismatch = "non conforme"
+install = "Installer SukiSU"
+uninstall = "Supprimer SukiSU"
+refuse_note = "Le noyau de ce téléphone n'est pas celui pour lequel l'image a été construite. L'écriture est refusée : l'image contient un init_boot destiné à un autre noyau, et le téléphone pourrait ne plus démarrer."
+check = "Rechercher des mises à jour"
+new_version = "Une version plus récente de SukiSU {version} est disponible ; reprenez l'init boot corrigé pour l'utiliser"

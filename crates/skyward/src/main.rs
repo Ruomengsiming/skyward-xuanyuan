@@ -19,6 +19,8 @@ mod haptics;
 mod input;
 #[cfg(target_os = "android")]
 mod keys;
+mod magisk;
+mod sukisu;
 #[cfg(target_os = "android")]
 mod merge;
 #[cfg(target_os = "android")]
@@ -79,6 +81,43 @@ enum Cmd {
         #[arg(long, default_value = "/skyward/device.toml")]
         config: String,
         names: Vec<String>,
+    },
+    /// Show the Magisk build the system carries and its modules; with a
+    /// module name, turn it on or off, or ask Magisk to remove it.
+    Magisk {
+        /// The module to change, by the name of its folder.
+        #[arg(long)]
+        module: Option<String>,
+        /// Let Magisk load the module at its next start.
+        #[arg(long, conflicts_with_all = ["disable", "remove"])]
+        enable: bool,
+        /// Keep Magisk from loading the module at its next start.
+        #[arg(long, conflicts_with_all = ["enable", "remove"])]
+        disable: bool,
+        /// Ask Magisk to take the module away at its next start.
+        #[arg(long, conflicts_with_all = ["enable", "disable"])]
+        remove: bool,
+        /// Ask Magisk's channel whether a newer build exists.
+        #[arg(long)]
+        check: bool,
+        /// Patch the system slot's boot with the stable Magisk tools the
+        /// recovery carries and write it back: the one-click install.
+        #[arg(long, conflicts_with = "install_alpha")]
+        install: bool,
+        /// The same with the alpha Magisk tools instead.
+        #[arg(long)]
+        install_alpha: bool,
+    },
+    /// Patch the system slot's init boot with the SukiSU image the
+    /// recovery carries, or put the stock init boot back to take it out.
+    SukiSU {
+        /// Patch the system slot's init boot with the SukiSU image, once
+        /// the phone's kernel is the one it was built for.
+        #[arg(long)]
+        install: bool,
+        /// Put the stock init boot back, taking SukiSU out.
+        #[arg(long)]
+        uninstall: bool,
     },
     /// Run as the recovery service (what init starts as /system/bin/recovery).
     Recovery,
@@ -250,6 +289,10 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Magisk { module, enable, disable, remove, check, install, install_alpha } => {
+            magisk_cmd(module.as_deref(), enable, disable, remove, check, install, install_alpha)
+        }
+        Cmd::SukiSU { install, uninstall } => sukisu_cmd(install, uninstall),
         Cmd::Recovery => recovery(),
         Cmd::Reboot { target } => {
             let p = Power::parse(&target).ok_or_else(|| anyhow!("unknown target {target:?}"))?;
@@ -772,6 +815,103 @@ fn adopt_installed_version(props: &std::collections::HashMap<String, String>) ->
 /// goes on stays in misc until the work is done; any other is cleared at
 /// once, so that any reboot from here boots the system. Failures go to the
 /// kernel log and still end the process, which init then starts again.
+/// Patch the system slot's boot with the SukiSU image the recovery
+/// carries, once the phone's kernel is the one it was built for; put the
+/// stock boot image back to take SukiSU out again.
+fn sukisu_cmd(install: bool, uninstall: bool) -> Result<()> {
+    let slot = skyward_vab::current_slot()?.map(|s| s.suffix()).unwrap_or("_a");
+    if install {
+        let note = sukisu::install(slot)?;
+        println!("{note}");
+        println!("reboot to the system to use it");
+        return Ok(());
+    }
+    if uninstall {
+        let note = sukisu::uninstall(slot)?;
+        println!("{note}");
+        return Ok(());
+    }
+    let state = sukisu::state()?;
+    let kernel = if state.kernel_matches() {
+        format!("matches ({})", state.kernel)
+    } else {
+        format!(
+            "mismatch: the phone runs {}, but the image is for {}",
+            state.kernel, state.expected_kernel
+        )
+    };
+    println!("SukiSU: patched={} stock={}, kernel {kernel}", state.patched, state.stock);
+    Ok(())
+}
+/// Show Magisk's build and modules, change one module, ask its channel
+/// whether a newer build exists, or patch the system slot's boot in place.
+fn magisk_cmd(
+    module: Option<&str>,
+    enable: bool,
+    disable: bool,
+    remove: bool,
+    check: bool,
+    install: bool,
+    install_alpha: bool,
+) -> Result<()> {
+    if install || install_alpha {
+        let channel = if install_alpha { magisk::Channel::Alpha } else { magisk::Channel::Stable };
+        let slot = skyward_vab::current_slot()?.map(|s| s.suffix()).unwrap_or("_a");
+        let note = magisk::install_one_click(channel, slot)?;
+        println!("{note}");
+        println!("Magisk was written into the system slot's boot; reboot to the system to use it");
+        return Ok(());
+    }
+    if let Some(id) = module {
+        if enable {
+            magisk::set_enabled(id, true)?;
+            println!("{id} will load at the system's next start");
+            return Ok(());
+        }
+        if disable {
+            magisk::set_enabled(id, false)?;
+            println!("{id} will not load at the system's next start");
+            return Ok(());
+        }
+        if remove {
+            magisk::mark_remove(id)?;
+            println!("{id} will be removed at the system's next start");
+            return Ok(());
+        }
+        anyhow::bail!("--module needs --enable, --disable, or --remove");
+    }
+    match magisk::installed() {
+        Ok(i) => println!("Magisk {} (version code {})", i.version, i.version_code),
+        Err(e) => println!("no Magisk build: {e:#}"),
+    }
+    for m in magisk::modules()? {
+        let state = match m.enabled {
+            true => "on",
+            false => "off",
+        };
+        println!("  [{state}] {} {} — {}", m.id, m.version, m.description);
+    }
+    if check {
+        #[cfg(target_os = "android")]
+        {
+            let running = magisk::installed().map(|i| i.version_code).unwrap_or(0);
+            let agent = skyward_net::http::agent(Default::default());
+            match skyward_net::magisk::ask(&agent, running) {
+                Ok(newest) => {
+                    if newest.newer {
+                        println!("newer Magisk available: {} (version code {})", newest.version, newest.version_code);
+                        println!("  {}", newest.url);
+                    } else {
+                        println!("Magisk is up to date against the stable channel ({})", newest.version);
+                    }
+                }
+                Err(e) => println!("the Magisk channel did not answer: {e:#}"),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn recovery() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let run = || -> Result<()> {

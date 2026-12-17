@@ -667,34 +667,30 @@ impl App {
                     return vec![Effect::StopSkywardUpdate];
                 }
             }
-            Action::KernelSuInstall => {
-                self.state.kernelsu_job = Some(KernelSuJob::Installing);
-                self.refresh();
-                return vec![Effect::InstallKernelSu];
+            Action::MagiskEnabled { index, enabled } => {
+                let Some(Ok(info)) = &self.state.magisk else { return Vec::new() };
+                let Some(module) = info.modules.get(index) else { return Vec::new() };
+                return vec![Effect::MagiskEnabled { id: module.id.clone(), enabled }];
             }
-            Action::KernelSuRemove => {
-                self.state.kernelsu_job = Some(KernelSuJob::Removing);
-                self.refresh();
-                return vec![Effect::RemoveKernelSu];
+            Action::MagiskRemove(index) => {
+                let Some(Ok(info)) = &self.state.magisk else { return Vec::new() };
+                let Some(module) = info.modules.get(index) else { return Vec::new() };
+                return vec![Effect::MagiskRemove(module.id.clone())];
             }
-            Action::KernelSuRefresh => return vec![Effect::ReadKernelSu],
-            Action::KernelSuToggle(k) => {
-                let Some(Ok(ks)) = &self.state.kernelsu else {
-                    return Vec::new();
-                };
-                let Some(m) = ks.modules.get(k) else {
-                    return Vec::new();
-                };
-                return vec![Effect::SetKernelSuModule { id: m.id.clone(), on: !m.loaded() }];
+            Action::CheckMagisk => {
+                if matches!(self.state.magisk_check, MagiskCheck::Idle | MagiskCheck::Failed(_)) {
+                    self.state.magisk_check = MagiskCheck::Asking;
+                    return vec![Effect::CheckMagisk];
+                }
             }
-            Action::KernelSuRemoveModule(k) => {
-                let Some(Ok(ks)) = &self.state.kernelsu else {
-                    return Vec::new();
-                };
-                let Some(m) = ks.modules.get(k) else {
-                    return Vec::new();
-                };
-                return vec![Effect::RemoveKernelSuModule { id: m.id.clone() }];
+            Action::InstallMagisk(channel) => return vec![Effect::InstallMagisk(channel)],
+            Action::InstallSukiSU => return vec![Effect::InstallSukiSU],
+            Action::UninstallSukiSU => return vec![Effect::UninstallSukiSU],
+            Action::CheckSukiSU => {
+                if matches!(self.state.sukisu_check, SukiSUCheck::Idle | SukiSUCheck::Failed(_)) {
+                    self.state.sukisu_check = SukiSUCheck::Asking;
+                    return vec![Effect::CheckSukiSU];
+                }
             }
             Action::Unavailable(text) => self.say(text, now),
         }

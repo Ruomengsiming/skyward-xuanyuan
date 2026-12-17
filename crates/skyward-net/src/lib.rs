@@ -5,10 +5,12 @@ pub mod github;
 pub mod http;
 #[cfg(target_os = "android")]
 pub mod iface;
+pub mod magisk;
 pub mod reach;
 pub mod release;
 pub mod saved;
 pub mod sntp;
+pub mod sukisu;
 pub mod supplicant;
 pub mod wlan;
 

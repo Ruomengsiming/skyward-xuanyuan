@@ -697,6 +697,9 @@ mount = "Mount"
 wipe = "Wipe data"
 relabel = "Fix SELinux contexts"
 filesystems = "Filesystems"
+magisk = "Magisk"
+sukisu = "SukiSU"
+
 
 [home]
 # Under the word that the second system did not start.
@@ -1809,19 +1812,36 @@ no_usb_drive = "No USB drive"
 connect_usb_drive = "Connect a USB drive through OTG to see its files here."
 usb_drive_format = "Use a USB drive formatted as FAT32 or exFAT. {why}"
 
-# KernelSU: whether its kernel module is in the vendor boot image, and the
 # modules it manages.
-[kernelsu]
-title = "KernelSU"
-reading = "Reading"
-unreadable = "Couldn't read"
-not_installed = "Not installed"
+
+[magisk]
+build = "Build"
 installed = "Installed"
-actions = "Actions"
-install = "Install KernelSU"
-remove = "Remove KernelSU"
-refresh = "Refresh"
+none = "No Magisk under /data/adb"
+check = "Check for updates"
 modules = "Modules"
-no_modules = "No modules"
-installing = "Writing the vendor boot image"
-removing = "Taking the module out"
+no_modules = "No modules are installed"
+on = "On"
+off = "Off"
+next_boot = "Changes take effect the next time the system starts."
+install_note = "Choose a Magisk zip to install. It patches the system slot boot and sets Magisk up under /data/adb."
+reinstall = "Reinstall from a zip"
+one_click = "One-click install (stable)"
+one_click_alpha = "One-click install (alpha)"
+new_version = "Newer Magisk {version} is available"
+
+
+[sukisu]
+status = "Status"
+none = "The recovery carries no SukiSU image"
+not_carried = "This build does not carry the SukiSU images, so it cannot install or remove it."
+expected = "Image is built for"
+running = "This phone runs"
+matching = "Kernel check"
+kernel_ok = "matches"
+kernel_mismatch = "does not match"
+install = "Install SukiSU"
+uninstall = "Remove SukiSU"
+refuse_note = "The kernel this phone runs is not the one the image is built for. Flushing it is refused: the init boot it carries is for the other kernel, and the phone may not boot."
+check = "Check for updates"
+new_version = "Newer SukiSU {version} is available; rebuild the patched init boot to use it"

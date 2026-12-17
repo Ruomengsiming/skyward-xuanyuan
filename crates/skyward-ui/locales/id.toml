@@ -605,6 +605,9 @@ mount = "Mount"
 wipe = "Hapus data"
 relabel = "Perbaiki konteks SELinux"
 filesystems = "Sistem file"
+magisk = "Magisk"
+sukisu = "SukiSU"
+
 
 [home]
 tap_to_see_why = "Ketuk untuk lihat sebabnya"
@@ -1552,19 +1555,36 @@ no_usb_drive = "Tidak ada drive USB"
 connect_usb_drive = "Hubungkan drive USB melalui OTG untuk melihat filenya di sini."
 usb_drive_format = "Gunakan drive USB berformat FAT32 atau exFAT. {why}"
 
-# KernelSU: whether its kernel module is in the vendor boot image, and the
 # modules it manages.
-[kernelsu]
-title = "KernelSU"
-reading = "Reading"
-unreadable = "Couldn't read"
-not_installed = "Not installed"
-installed = "Installed"
-actions = "Actions"
-install = "Install KernelSU"
-remove = "Remove KernelSU"
-refresh = "Refresh"
-modules = "Modules"
-no_modules = "No modules"
-installing = "Writing the vendor boot image"
-removing = "Taking the module out"
+
+[magisk]
+build = "Versi"
+installed = "Terpasang"
+none = "Tidak ada Magisk di /data/adb"
+check = "Periksa pembaruan"
+modules = "Modul"
+no_modules = "Tidak ada modul terpasang"
+on = "Aktif"
+off = "Nonaktif"
+next_boot = "Perubahan berlaku saat sistem menyala lagi."
+install_note = "Pilih zip Magisk untuk dipasang. Zip ini menambal boot slot sistem dan menyiapkan Magisk di /data/adb."
+reinstall = "Pasang ulang dari zip"
+one_click = "Instalasi sekali klik"
+one_click_alpha = "Instalasi sekali klik (alpha)"
+new_version = "Magisk {version} lebih baru tersedia"
+
+
+[sukisu]
+status = "Status"
+none = "Recovery tidak menyertakan citra SukiSU"
+not_carried = "Versi ini tidak menyertakan citra SukiSU, jadi tidak dapat memasang maupun menghapusnya."
+expected = "Citra dibangun untuk kernel"
+running = "Perangkat ini berjalan di kernel"
+matching = "Pemeriksaan kernel"
+kernel_ok = "cocok"
+kernel_mismatch = "tidak cocok"
+install = "Pasang SukiSU"
+uninstall = "Hapus SukiSU"
+refuse_note = "Kernel perangkat ini bukan kernel yang dituju citra. Penulisan ditolak: citra membawa init_boot untuk kernel lain, dan perangkat mungkin tidak bisa menyala lagi."
+check = "Cek pembaruan"
+new_version = "Ada versi SukiSU {version} yang baru; buat ulang init boot yang sudah ditambal untuk menggunakannya"

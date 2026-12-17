@@ -2480,7 +2480,6 @@ dependencies = [
  "skyward-files",
  "skyward-info",
  "skyward-install",
- "skyward-kernelsu",
  "skyward-lp",
  "skyward-modules",
  "skyward-mtp",
@@ -2623,16 +2622,6 @@ dependencies = [
  "zerocopy",
  "zip 8.6.0",
  "zstd",
-]
-
-[[package]]
-name = "skyward-kernelsu"
-version = "0.6.2"
-dependencies = [
- "abootimg-oxide",
- "anyhow",
- "skyward-bootimg",
- "tempfile",
 ]
 
 [[package]]
@@ -2809,7 +2798,6 @@ dependencies = [
  "serde_json",
  "skyward-info",
  "skyward-install",
- "skyward-kernelsu",
  "skyward-net",
  "skyward-systems",
  "skyward-vab",

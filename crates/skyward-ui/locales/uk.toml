@@ -620,6 +620,9 @@ mount = "Монтування"
 wipe = "Очищення даних"
 relabel = "Виправлення контекстів SELinux"
 filesystems = "Файлові системи"
+magisk = "Magisk"
+sukisu = "SukiSU"
+
 
 [home]
 tap_to_see_why = "Торкніться, щоб побачити причину"
@@ -1594,19 +1597,36 @@ no_usb_drive = "USB-накопичувача немає"
 connect_usb_drive = "Під’єднайте USB-накопичувач через OTG, щоб побачити тут його файли."
 usb_drive_format = "Використовуйте USB-накопичувач, відформатований у FAT32 або exFAT. {why}"
 
-# KernelSU: whether its kernel module is in the vendor boot image, and the
 # modules it manages.
-[kernelsu]
-title = "KernelSU"
-reading = "Reading"
-unreadable = "Couldn't read"
-not_installed = "Not installed"
-installed = "Installed"
-actions = "Actions"
-install = "Install KernelSU"
-remove = "Remove KernelSU"
-refresh = "Refresh"
-modules = "Modules"
-no_modules = "No modules"
-installing = "Writing the vendor boot image"
-removing = "Taking the module out"
+
+[magisk]
+build = "Збірка"
+installed = "Встановлено"
+none = "Magisk у /data/adb немає"
+check = "Перевірити оновлення"
+modules = "Модулі"
+no_modules = "Модулі не встановлено"
+on = "Увімкн."
+off = "Вимкн."
+next_boot = "Зміни набудуть чинності під час наступного запуску."
+install_note = "Виберіть zip-файл Magisk для встановлення. Він патчить boot системного слота та налаштовує Magisk у /data/adb."
+reinstall = "Перевстановити з zip"
+one_click = "Встановлення одним клацанням"
+one_click_alpha = "Встановлення одним клацанням (alpha)"
+new_version = "Доступна новіша Magisk {version}"
+
+
+[sukisu]
+status = "Стан"
+none = "У recovery немає образу SukiSU"
+not_carried = "Ця версія не містить образів SukiSU, тому встановити чи видалити їх неможливо."
+expected = "Образ зібрано під ядро"
+running = "Це пристрій працює на ядрі"
+matching = "Перевірка ядра"
+kernel_ok = "відповідає"
+kernel_mismatch = "не відповідає"
+install = "Встановити SukiSU"
+uninstall = "Видалити SukiSU"
+refuse_note = "Ядро цього пристрою не те, під яке зібрано образ. Запис буде відхилено: у образі init_boot для іншого ядра, і пристрій може не увімкнутися."
+check = "Перевірити оновлення"
+new_version = "Доступна новіша версія SukiSU {version}; переспрямуйте виправлений init boot, щоб нею скористатися"

@@ -73,8 +73,10 @@ body:
     attributes:
       label: Kernel / 内核
       description: |
-        What `adb shell uname -r` prints.
-        `adb shell uname -r` 的输出。
+        What `adb shell uname -r` prints. The pre-baked SukiSU image fits one exact kernel string,
+        so this decides whether it can be used on your phone at all.
+        `adb shell uname -r` 的输出。预烘焙的 SukiSU 镜像只对**某一个精确的内核串**适用，
+        这一项决定它能否用在这台手机上。
       placeholder: 6.12.38-android16-…
   - type: checkboxes
     id: testing

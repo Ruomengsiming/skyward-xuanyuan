@@ -315,7 +315,17 @@ impl Station {
                     }
                 }
             }
-            Command::Named(named) => self.named = named,
+            Command::Named(named) => {
+                self.named = named;
+                // The scan the WLAN made as it came on named no network, so
+                // one that hides its name is not in it, and nothing else
+                // scans until the WLAN page shows: scan for the ones named
+                // now, so the network that hid its name is found and asked
+                // for by itself.
+                if !self.named.is_empty() {
+                    self.command(Command::Scan);
+                }
+            }
             Command::Join { ssid, name, security, password, hidden } => {
                 self.unaddress();
                 // One the last scan did not see may hide its name, as one

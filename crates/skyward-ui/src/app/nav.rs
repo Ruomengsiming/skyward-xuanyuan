@@ -405,7 +405,22 @@ impl App {
                 vec![Effect::CheckSkyward]
             }
             Screen::Wlan if self.state.wlan.as_ref().is_some_and(|w| w.power == Power::On) => vec![Effect::ScanWlan],
-            Screen::KernelSu => vec![Effect::ReadKernelSu],
+            Screen::Magisk => {
+                let mut fx = vec![Effect::ReadMagisk];
+                if matches!(self.state.magisk_check, MagiskCheck::Idle | MagiskCheck::Failed(_)) && self.state.online() {
+                    self.state.magisk_check = MagiskCheck::Asking;
+                    fx.push(Effect::CheckMagisk);
+                }
+                fx
+            }
+            Screen::SukiSU => {
+                let mut fx = vec![Effect::ReadSukiSU];
+                if matches!(self.state.sukisu_check, SukiSUCheck::Idle | SukiSUCheck::Failed(_)) && self.state.online() {
+                    self.state.sukisu_check = SukiSUCheck::Asking;
+                    fx.push(Effect::CheckSukiSU);
+                }
+                fx
+            }
             _ => Vec::new(),
         }
     }

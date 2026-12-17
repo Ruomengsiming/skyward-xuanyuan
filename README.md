@@ -4,10 +4,12 @@
 
 English | [简体中文](README.zh-CN.md)
 
-> **This repository adapts Skyward to the Xiaomi 15 Ultra (`xuanyuan`) and adds KernelSU.**
-> It can read and write `vendor_boot`, and its recovery gains a **KernelSU** page that
-> installs the KernelSU kernel module into the phone's vendor boot image, removes it again
-> and switches the modules KernelSU manages. Start at [docs/INDEX.md](docs/INDEX.md).
+> **This repository adapts Skyward to the Xiaomi 15 Ultra (`xuanyuan`) and bundles Magisk and SukiSU.**
+> Its recovery carries Magisk in two channels (Stable and Alpha), and a **Magisk** page that
+> patches the phone's `init_boot` image in one tap, checks Magisk's channel for a newer build
+> and switches the modules Magisk manages; a **SukiSU** page flashes the pre-baked `init_boot`
+> into place, only when the phone's kernel is exactly the build the image is for. Start at
+> [docs/INDEX.md](docs/INDEX.md).
 
 Skyward is a recovery written in Rust, from scratch.
 

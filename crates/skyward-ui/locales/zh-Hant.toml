@@ -605,6 +605,9 @@ mount = "掛載"
 wipe = "清除資料"
 relabel = "修復 SELinux 上下文"
 filesystems = "檔案系統"
+magisk = "Magisk"
+sukisu = "SukiSU"
+
 
 [home]
 tap_to_see_why = "點按查看原因"
@@ -1552,18 +1555,35 @@ no_usb_drive = "未連接 USB 隨身碟"
 connect_usb_drive = "透過 OTG 連接 USB 隨身碟後，將在此顯示其中的檔案。"
 usb_drive_format = "請使用 FAT32 或 exFAT 格式的 USB 隨身碟。{why}"
 
-# KernelSU：核心模組是否已寫入 vendor_boot，以及它管理的模組。
-[kernelsu]
-title = "KernelSU"
-reading = "讀取中"
-unreadable = "無法讀取"
-not_installed = "未安裝"
+
+[magisk]
+build = "版本"
 installed = "已安裝"
-actions = "操作"
-install = "安裝 KernelSU"
-remove = "卸載 KernelSU"
-refresh = "重新整理"
+none = "/data/adb 下沒有 Magisk"
+check = "檢查更新"
 modules = "模組"
-no_modules = "沒有模組"
-installing = "正在寫入 vendor_boot 分區"
-removing = "正在移除核心模組"
+no_modules = "沒有已安裝的模組"
+on = "啟用"
+off = "停用"
+next_boot = "更改將在系統下次啟動時生效。"
+install_note = "選擇 Magisk 壓縮包安裝。會修補系統槽的 boot 並在 /data/adb 下完成 Magisk 佈置。"
+reinstall = "從壓縮包重裝"
+one_click = "一鍵安裝"
+one_click_alpha = "一鍵安裝（Alpha）"
+new_version = "有更新的 Magisk {version}"
+
+
+[sukisu]
+status = "狀態"
+none = "恢復包中沒有 SukiSU 映像"
+not_carried = "這個版本不攜帶 SukiSU 映像，因此無法安裝或移除。"
+expected = "映像適配核心"
+running = "本機目前核心"
+matching = "核心驗證"
+kernel_ok = "相符"
+kernel_mismatch = "不相符"
+install = "安裝 SukiSU"
+uninstall = "移除 SukiSU"
+refuse_note = "本機核心不是該映像所適配的核心。寫入會被拒絕：映像裡的是另一個核心的 init_boot，寫入可能導致無法開機。"
+check = "檢查更新"
+new_version = "有新版本 SukiSU {version}；需重新構建打補丁的 init boot 才能使用"
