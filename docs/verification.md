@@ -85,6 +85,19 @@ cargo ndk -t arm64-v8a --platform 30 clippy --locked --workspace --all-targets -
 > 早期一次误报：脚本把 `adb` 的 `Permission denied` 误读成"0 模块"，实际是权限不足，模块都在。
 > 结论以设备实际输出为准。
 
+## 6. CI 实跑（本次推送）
+
+推送 `52b649c` 后，GitHub Actions run `50300102435` 全部 job 绿：
+
+- `Lint and test`（= §4 的三项门槛）**success**；
+- `Recovery for xuanyuan` **success**，日志：
+  `wrote out/skyward-52b649c-xuanyuan-OS4.0.5.0.XOACNXM.img (0 bytes kernel, 59479494 bytes ramdisk, 104857600 bytes in all)`；
+- 上传 artifact `skyward-52b649c-xuanyuan-OS4.0.5.0.XOACNXM.zip`（51.04 MiB，明显大于未带工具的机型
+  42–44 MiB，符合内置 Magisk+SukiSU 的体积）。
+
+对比：**未修复 `type_complexity` 的 `cd1b770`，其 run 的 `Lint and test` 是 `failure`**——正是 §4
+记录的那个 android clippy 错误。`52b649c` 的 success 证明修复有效。
+
 ## 尚未验证的部分
 
 1. **Magisk/SukiSU 的完整 round-trip**：`boot_patch.sh` 对真实 `init_boot_a` 打补丁写回、以及
@@ -93,9 +106,7 @@ cargo ndk -t arm64-v8a --platform 30 clippy --locked --workspace --all-targets -
    的系统侧表现。
 2. **其他固件版本**：只针对 `OS4.0.5.0.XOACNXM` 与其内核 `6.6.118` 验证过。
 3. **在线更新 Magisk 本体**：页面能查 channel 是否有更新，但下载并重新打补丁尚未实现。
-4. **CI 产物的实跑**：`check` 门槛三项已在本机用 `--locked` 复现通过（§4），但尚未等到一次真实
-   GitHub Actions run 为 `xuanyuan` 产出 zip。**推送到 `main` 后应观察 `recovery` job 是否绿并上传
-   artifact**（`ci.md` 或本页应回填真实 run 的结果）。
+4. **CI 产物的实跑**：已完成，见 §6（run `50300102435` 全绿，`xuanyuan` 镜像与 artifact 已产出）。
 
 复现以上结论所需的命令见 [build.md](build.md#5-校验产物) 与
 [build.md](build.md#6-质量门禁)。

@@ -141,3 +141,6 @@ SukiSU」写回原厂镜像（或刷回第 4 节的备份），再装 Magisk。
   与本机 `_andrel_token.sh` 的"带 token 构建"分工不同。token 永不进入 CI 或仓库（见
   [privacy.md](privacy.md)）。
 - **发布**：打 `v*` 的 **tag** 时，`release` job 用 `gh release create` 发 zip + SHA256SUMS。
+- **已实跑**：`52b649c` 推送触发的 run `50300102435` 全绿，`Recovery for xuanyuan` 产出
+  `skyward-52b649c-xuanyuan-OS4.0.5.0.XOACNXM.zip`（104857600 字节镜像，见
+  [verification.md](verification.md#6-ci-实跑本次推送)）。
