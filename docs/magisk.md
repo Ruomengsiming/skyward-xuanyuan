@@ -132,5 +132,5 @@ SukiSU 已生效时，一键安装的滑钮**灰显**（`sukisu_in`），从界�
 - **在线更新 Magisk 本体**：页面能查 channel 是否有更新，但"从 channel 下载新 build 并重新打补丁
   `init_boot`"尚未做。目前的更新方式是重新构建/更新 `devices/xuanyuan/magisk/` 再走一键安装。
 
-页面行为已在真机上验证过（见 [verification.md](verification.md#3-真机验证build-5)），
+页面行为已在真机上验证过（见 [verification.md](verification.md#5-真机验证build-5)），
 尚未核对的是 Magisk **在系统内**接管模块的完整表现（recovery 只写标记，真正生效在下次开机）。

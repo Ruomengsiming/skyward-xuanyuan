@@ -129,10 +129,11 @@ SukiSU」写回原厂镜像（或刷回第 4 节的备份），再装 Magisk。
 
 ## 9. GitHub CI 自动产出
 
-推送到 `main` 后，GitHub Actions 会自动构建并**上传本设备的 recovery 镜像**（zip + SHA256SUMS），
+推送到任意分支后，GitHub Actions 会自动构建并**上传本设备的 recovery 镜像**（zip + SHA256SUMS），
 不需要本地手工构建。见 [build.md](build.md#8-ci-自动产出) 的完整说明。要点：
 
-- **触发**：`push` 到 `main`（`recovery` job 对 `devices/*.toml` 里每个设备跑一次，`xuanyuan` 在内）。
+- **触发**：`push` 到任意分支（`build.yml` 的 `branches: ["**"]`）或打 `v*` tag；`recovery` job 对
+  `devices/*.toml` 里每个设备跑一次，`xuanyuan` 在内。
 - **门槛**：`check` job 先跑 `cargo clippy --locked -D warnings`（host 与 android 两侧）+ 
   `cargo test --locked --workspace`，任何警告/失败都会让 CI 红，不产出镜像。
 - **产物**：`recovery` job 用 `skyward-pack` 从原厂更新包取 `stock/recovery.img`（缓存），再带

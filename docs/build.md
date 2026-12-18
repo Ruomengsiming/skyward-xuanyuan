@@ -163,12 +163,13 @@ ndk cargo clippy --locked --workspace --all-targets \
 
 ## 8. CI 自动产出
 
-推送到 `main` 后，GitHub Actions 会自动构建并上传本设备的 recovery 镜像，不需要本地手工构建。
-工作流在 `.github/workflows/build.yml`（`check`、`tools`、`devices`、`recovery`、`release` 等 job）
+推送到任意分支后，GitHub Actions 会自动构建并上传本设备的 recovery 镜像，不需要本地手工构建。
+工作流在 `.github/workflows/build.yml`（`tag`、`check`、`tools`、`devices`、`recovery`、`release` 等 job）
 与 `.github/actions/setup/action.yml`（统一装 Rust 1.100.0 + NDK r29 + cargo-ndk 4.1.2 + 依赖缓存）。
 
 | job | 做什么 |
 | --- | --- |
+| `tag` | 仅打 `v*` tag 时：核对 tag 名与 `Cargo.toml` 的 `version` 一致，不一致直接失败，不发版 |
 | `check` | **门槛**：`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace`、`cargo ndk -t arm64-v8a --platform 30 clippy --locked --workspace --all-targets -- -D warnings`。任一失败则 CI 红，不产出镜像 |
 | `tools` | 用 cargo-ndk 构建 `skyward` + `system-init`(static) + `skyward-pack`，上传 tools artifact |
 | `devices` | 列出 `devices/*.toml`，为 `recovery` job 提供 matrix |

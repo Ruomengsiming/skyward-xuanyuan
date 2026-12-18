@@ -175,5 +175,7 @@ recovery 同时携带 Magisk（Stable + Alpha）与 SukiSU 两套工具链，但
 
 - **在线更新 SukiSU**：页面能查出 `SukiSU-Nova` 的新版本，但预烘焙镜像必须用原厂 `init_boot`
   重新构建，不能在线下载，因此「检查更新」只提示版本、不自动更新（见 §5 第 4 段）。
-- **真机界面实测**：镜像构建与单元测试已通过，但尚未刷入真机验证页面行为，见
-  [verification.md](verification.md#尚未验证的部分)。
+- **系统侧 round-trip**：预烘焙镜像写回 `init_boot` 后设备是否如预期启动、卸载写回原厂镜像后是否
+  完全还原，尚未用真机做「安装 → 重启 → 确认生效 → 移除 → 确认还原」。真机已核对的是 recovery
+  页面行为与模块/互斥状态（[verification.md](verification.md#5-真机验证build-5)），不是 `init_boot`
+  被改写后的系统侧表现（见 [verification.md](verification.md#尚未验证的部分)）。

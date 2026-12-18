@@ -41,7 +41,7 @@
   放在 `system/bin/sukisu/`（连同原厂镜像一起）；安装写回当前槽 `init_boot`，卸载写回原厂镜像。
   设备内核不精确匹配时**拒绝刷入**（见 [sukisu.md](sukisu.md#4-内核判别精确匹配fail-closed)）。
 - **镜像怎么出**：`skyward-pack recovery … --magisk-dir devices/xuanyuan/magisk --magisk-alpha-dir devices/xuanyuan/magisk-alpha --sukisu-dir devices/xuanyuan/sukisu --out <image>`。
-- **CI 自动出**：推送到 `main` 后，GitHub Actions 自动构建并上传本设备的 recovery zip（`recovery`
+- **CI 自动出**：推送到任意分支后，GitHub Actions 自动构建并上传本设备的 recovery zip（`recovery`
   job 对每个 `devices/*.toml` 跑一次），见 [build.md](build.md#8-ci-自动产出)。产物**匿名**（不烤 token）。
 - **页面怎么交互**：Magisk/SukiSU 状态行**直接展示**（不再可点）；一键安装与模块删除都**折出子菜单 +
   滑动确认**，模块不会单击即删；Magisk 与 SukiSU **互斥**（同一 `init_boot`，装一个替换另一个）。
