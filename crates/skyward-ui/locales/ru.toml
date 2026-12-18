@@ -572,6 +572,7 @@ failed = "Не удалось сохранить скриншот: {why}"
 not_kept = "Отложенные скриншоты не удалось перенести в галерею: {why}"
 
 [confirm]
+remove_module = 'Проведите, чтобы удалить модуль'
 install = "Свайп для установки"
 repair = "Свайп для исправления"
 change = "Свайп для смены"
@@ -592,6 +593,10 @@ merge = "Свайп для слияния"
 fix = "Свайп для исправления"
 switch_and_reboot = "Свайп для переключения и перезагрузки"
 remove = "Свайп для удаления"
+sukisu_install = "Свайп для установки SukiSU"
+sukisu_uninstall = "Свайп для удаления SukiSU"
+magisk_install = "Свайп для установки Magisk"
+magisk_install_alpha = "Свайп для установки Magisk (alpha)"
 
 [page]
 home = "Главная"
@@ -1600,6 +1605,7 @@ usb_drive_format = "Используйте USB-накопитель, отфор�
 # modules it manages.
 
 [magisk]
+removing = 'Будет удалён при следующем запуске системы'
 build = "Сборка"
 installed = "Установлена"
 none = "Magisk в /data/adb нет"
@@ -1616,6 +1622,8 @@ one_click_alpha = "Установка в один клик (alpha)"
 new_version = "Доступна более новая Magisk {version}"
 
 
+not_installed = "Не установлено"
+sukisu_first = "Удалите SukiSU перед установкой Magisk"
 [sukisu]
 status = "Состояние"
 none = "В recovery нет образа SukiSU"
@@ -1625,8 +1633,11 @@ running = "Это устройство работает на ядре"
 matching = "Проверка ядра"
 kernel_ok = "совпадает"
 kernel_mismatch = "не совпадает"
-install = "Установить SukiSU"
-uninstall = "Удалить SukiSU"
+installed = "SukiSU"
+installed_yes = "установлен"
+installed_no = "не установлен"
+installed_unknown = "неизвестно"
 refuse_note = "Ядро этого устройства не то, под которое собран образ. Запись будет отклонена: в образе init_boot для другого ядра, и устройство может не включиться."
 check = "Проверить обновления"
 new_version = "Доступна более новая версия SukiSU {version}; пересоберите исправленный init boot, чтобы использовать её"
+magisk_first = "Удалите Magisk перед установкой SukiSU"

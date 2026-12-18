@@ -557,6 +557,7 @@ failed = "Tidak dapat menyimpan screenshot: {why}"
 not_kept = "Screenshot yang disimpan sementara tidak dapat masuk ke galeri: {why}"
 
 [confirm]
+remove_module = 'Geser untuk menghapus modul'
 install = "Geser untuk instal"
 repair = "Geser untuk perbaiki"
 change = "Geser untuk ubah"
@@ -577,6 +578,10 @@ merge = "Geser untuk gabungkan"
 fix = "Geser untuk perbaiki"
 switch_and_reboot = "Geser untuk beralih dan mulai ulang"
 remove = "Geser untuk hapus"
+sukisu_install = "Geser untuk instal SukiSU"
+sukisu_uninstall = "Geser untuk hapus SukiSU"
+magisk_install = "Geser untuk instal Magisk"
+magisk_install_alpha = "Geser untuk instal Magisk (alpha)"
 
 [page]
 home = "Beranda"
@@ -1558,6 +1563,7 @@ usb_drive_format = "Gunakan drive USB berformat FAT32 atau exFAT. {why}"
 # modules it manages.
 
 [magisk]
+removing = 'Akan dihapus saat sistem berikutnya dimulai'
 build = "Versi"
 installed = "Terpasang"
 none = "Tidak ada Magisk di /data/adb"
@@ -1574,6 +1580,8 @@ one_click_alpha = "Instalasi sekali klik (alpha)"
 new_version = "Magisk {version} lebih baru tersedia"
 
 
+not_installed = "Belum terpasang"
+sukisu_first = "Copot SukiSU sebelum memasang Magisk"
 [sukisu]
 status = "Status"
 none = "Recovery tidak menyertakan citra SukiSU"
@@ -1583,8 +1591,11 @@ running = "Perangkat ini berjalan di kernel"
 matching = "Pemeriksaan kernel"
 kernel_ok = "cocok"
 kernel_mismatch = "tidak cocok"
-install = "Pasang SukiSU"
-uninstall = "Hapus SukiSU"
+installed = "SukiSU"
+installed_yes = "terpasang"
+installed_no = "tidak terpasang"
+installed_unknown = "tidak diketahui"
 refuse_note = "Kernel perangkat ini bukan kernel yang dituju citra. Penulisan ditolak: citra membawa init_boot untuk kernel lain, dan perangkat mungkin tidak bisa menyala lagi."
 check = "Cek pembaruan"
 new_version = "Ada versi SukiSU {version} yang baru; buat ulang init boot yang sudah ditambal untuk menggunakannya"
+magisk_first = "Copot Magisk sebelum memasang SukiSU"

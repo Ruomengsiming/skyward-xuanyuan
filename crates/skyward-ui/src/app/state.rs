@@ -268,11 +268,17 @@ pub struct State {
     pub magisk: Option<Result<MagiskInfo, String>>,
     /// How far asking Magisk's channel has come.
     pub magisk_check: MagiskCheck,
+    /// Which one-click install's submenu the Magisk page has open, so it
+    /// can fold its swipe-to-confirm track away until it is wanted.
+    pub magisk_expand: Option<MagiskChannel>,
     /// What the recovery carries of SukiSU, and what the phone runs,
     /// once asked.
     pub sukisu: Option<Result<SukiSUInfo, String>>,
     /// How far asking SukiSU-Nova's releases for a newer build has come.
     pub sukisu_check: SukiSUCheck,
+    /// The module whose remove mark a page's row has folded out, by its
+    /// place in the list it shows; none until the mark is touched.
+    pub module_removing: Option<usize>,
 }
 
 impl Default for State {
@@ -383,8 +389,10 @@ impl Default for State {
             traffic: Traffic::default(),
             magisk: None,
             magisk_check: MagiskCheck::Idle,
+            magisk_expand: None,
             sukisu: None,
             sukisu_check: SukiSUCheck::Idle,
+            module_removing: None,
         }
     }
 }

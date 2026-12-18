@@ -562,6 +562,7 @@ failed = "Ekran görüntüsü kaydedilemedi: {why}"
 not_kept = "Saklanan ekran görüntüleri galeriye eklenemedi: {why}"
 
 [confirm]
+remove_module = 'Modülü kaldırmak için kaydırın'
 install = "Yüklemek için kaydırın"
 repair = "Onarmak için kaydırın"
 change = "Değiştirmek için kaydırın"
@@ -582,6 +583,10 @@ merge = "Birleştirmek için kaydırın"
 fix = "Düzeltmek için kaydırın"
 switch_and_reboot = "Geçip yeniden başlatmak için kaydırın"
 remove = "Kaldırmak için kaydırın"
+sukisu_install = "SukiSU'yu yüklemek için kaydırın"
+sukisu_uninstall = "SukiSU'yu kaldırmak için kaydırın"
+magisk_install = "Magisk'i yüklemek için kaydırın"
+magisk_install_alpha = "Magisk'i (alpha) yüklemek için kaydırın"
 
 [page]
 home = "Ana sayfa"
@@ -1572,6 +1577,7 @@ usb_drive_format = "FAT32 veya exFAT olarak biçimlendirilmiş bir USB bellek ku
 # modules it manages.
 
 [magisk]
+removing = 'Sistemin bir sonraki açılışında kaldırılır'
 build = "Sürüm"
 installed = "Yüklü"
 none = "/data/adb altında Magisk yok"
@@ -1588,6 +1594,8 @@ one_click_alpha = "Tek tıkla kur (alpha)"
 new_version = "Daha yeni Magisk {version} var"
 
 
+not_installed = "Kurulu değil"
+sukisu_first = "Magisk'i kurmadan önce SukiSU'yu kaldırın"
 [sukisu]
 status = "Durum"
 none = "Kurtarma görüntüsü SukiSU imgesini içermiyor"
@@ -1597,8 +1605,11 @@ running = "Bu telefon şu çekirdekte"
 matching = "Çekirdek denetimi"
 kernel_ok = "uyuşuyor"
 kernel_mismatch = "uyuşmuyor"
-install = "SukiSU'yu kur"
-uninstall = "SukiSU'yu kaldır"
+installed = "SukiSU"
+installed_yes = "kurulu"
+installed_no = "kurulu değil"
+installed_unknown = "bilinemiyor"
 refuse_note = "Bu telefonun çekirdeği, imgenin yapıldığı çekirdek değil. Yazma reddedilir: görüntü başka bir çekirdek için hazırlanmış bir init_boot içerir ve telefon yeniden açılmayabilir."
 check = "Güncellemeleri denetle"
 new_version = "Daha yeni bir SukiSU sürümü var {version}; kullanmak için yamalı init boot'u yeniden derleyin"
+magisk_first = "SukiSU'yu kurmadan önce Magisk'i kaldırın"

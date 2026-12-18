@@ -2,8 +2,12 @@ use crate::app::{
     Action, BackupAt, BackupEnd, BackupField, BackupJob, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
     FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keep, Keys, LeftOut, LeftOutWhy, Log,
     Menu, Missing, Part, Pick, Place, Region, Rows,
-    MagiskCheck, MagiskChannel,
+    MagiskCheck,
+    MagiskChannel,
+    MagiskInfo,
+    MagiskModule,
     SukiSUCheck,
+    SukiSUInstall,
     Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Wipe,
     ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, LOGS, MEDIA_PART, SCREEN_OFF, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, slider_place, starting,
 };
@@ -20,7 +24,7 @@ use crate::term::{self, Term};
 use crate::texts;
 use crate::theme::Theme;
 use crate::icons::{self, Icon};
-use crate::widgets::{self, Caption, Detail, DockButton, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone, Trail};
+use crate::widgets::{self, Block, Caption, Detail, DockButton, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone, Trail};
 use skyward_info::{DeviceInfo, VERSION};
 use skyward_install::{Outcome, Place as FlashPlace, Reflash, Refusal, Stage};
 use skyward_net::download::Progress;
@@ -159,6 +163,19 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
         Confirm::SwitchSystem => (confirm::SWITCH_AND_REBOOT, false),
         Confirm::RemoveSystem => (confirm::REMOVE, true),
         Confirm::InstallSystem => (confirm::INSTALL, false),
+        // SukiSU's install writes the patched init boot and removing it
+        // puts the stock one back: the first is what the page is for and
+        // the second is irreversible, as the other red tracks are.
+        Confirm::SukiSUInstall => (confirm::SUKISU_INSTALL, false),
+        Confirm::SukiSUUninstall => (confirm::SUKISU_UNINSTALL, true),
+        // One-click install patches the boot with the build the recovery
+        // carries for the channel, as SukiSU's does with its image: it is
+        // what the page is for, so it is green, not red.
+        Confirm::MagiskInstall => (confirm::MAGISK_INSTALL, false),
+        Confirm::MagiskInstallAlpha => (confirm::MAGISK_INSTALL_ALPHA, false),
+        // Taking a module away is irreversible, as the other red tracks
+        // are, so the row's remove submenu swipes a red track.
+        Confirm::RemoveSukiSUModule(_) | Confirm::RemoveMagiskModule(_) => (confirm::REMOVE_MODULE, true),
     };
     (s.lang.pick(label), danger)
 }
@@ -483,42 +500,57 @@ pub fn sukisu(cx: &Ctx) -> Frame {
     } else {
         l.pick(texts::sukisu::KERNEL_MISMATCH).to_string()
     };
+    // Whether the init boot the system starts from is the patched one,
+    // read as the slot against the images the recovery carries.
+    let installed = match info.installed {
+        SukiSUInstall::Yes => l.pick(texts::sukisu::INSTALLED_YES),
+        SukiSUInstall::No => l.pick(texts::sukisu::INSTALLED_NO),
+        SukiSUInstall::Unknown => l.pick(texts::sukisu::INSTALLED_UNKNOWN),
+    };
     let rows = vec![
-        Row::new(l.pick(texts::sukisu::EXPECTED)).trail(Trail::Value(&info.expected_kernel)),
-        Row::new(l.pick(texts::sukisu::RUNNING)).trail(Trail::Value(&info.kernel)),
-        Row::new(l.pick(texts::sukisu::MATCHING)).trail(Trail::Value(&status)),
+        Row::new(l.pick(texts::sukisu::EXPECTED)).trail(Trail::Text(&info.expected_kernel)),
+        Row::new(l.pick(texts::sukisu::RUNNING)).trail(Trail::Text(&info.kernel)),
+        Row::new(l.pick(texts::sukisu::MATCHING)).trail(Trail::Text(&status)),
+        Row::new(l.pick(texts::sukisu::INSTALLED)).trail(Trail::Text(installed)),
     ];
     let y = widgets::list(&mut c, t, f, y, &rows).bottom;
-    let actions = widgets::list(
-        &mut c,
-        t,
-        f,
-        y,
-        &[
-            Row::new(l.pick(texts::sukisu::INSTALL)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
-            Row::new(l.pick(texts::sukisu::UNINSTALL)).icon(RED, Icon::Install).trail(Trail::Arrow),
-        ],
-    );
-    out.extend(hits(&actions.rows, &[Action::InstallSukiSU, Action::UninstallSukiSU]));
+    // Installing and removing both write the init boot, so each waits for a
+    // swipe to confirm, as the other irreversible controls do. The install
+    // track is greyed until the phone's kernel is the one the image is for,
+    // and while Magisk gives the phone its root, as the two cannot both
+    // patch the boot.
+    let magisk_in = matches!(&s.magisk, Some(Ok(m)) if m.installed());
+    let (install_label, install_danger) = confirm_label(Confirm::SukiSUInstall, s);
+    let install = if info.kernel_matches() && !magisk_in {
+        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), install_label, install_danger, s.confirm);
+        out.push(Hit { rect: track, action: Action::Confirm(Confirm::SukiSUInstall) });
+        track
+    } else {
+        widgets::confirm_waiting(&mut c, t, f, y + t.m.dp(24.0), install_label)
+    };
+    let (uninstall_label, uninstall_danger) = confirm_label(Confirm::SukiSUUninstall, s);
+    let uninstall = widgets::confirm(&mut c, t, f, install.y + install.h + t.m.dp(16.0), uninstall_label, uninstall_danger, s.confirm);
+    out.push(Hit { rect: uninstall, action: Action::Confirm(Confirm::SukiSUUninstall) });
+    let actions_bottom = uninstall.y + uninstall.h + t.m.dp(24.0);
     // Asking SukiSU-Nova's releases for a newer build, as the page does.
     // A newer release is not downloaded as it is: the image is the phone's
     // own init boot patched with it, so it must be baked again first.
     let after = match &s.sukisu_check {
-        SukiSUCheck::Asking => widgets::list(&mut c, t, f, actions.bottom, &[Row::new(l.pick(texts::update::CHECKING)).trail(Trail::None)]).bottom,
+        SukiSUCheck::Asking => widgets::list(&mut c, t, f, actions_bottom, &[Row::new(l.pick(texts::update::CHECKING)).trail(Trail::None)]).bottom,
         SukiSUCheck::Answered(newest) => {
             let (title, detail) = if newest.newer {
                 (texts::sukisu::new_version(l, &newest.version), newest.url.clone())
             } else {
                 (l.pick(texts::update::UP_TO_DATE).to_string(), newest.version.clone())
             };
-            widgets::list(&mut c, t, f, actions.bottom, &[Row::new(&title).icon(GREEN, Icon::Install).subtitle(&detail).trail(Trail::None)]).bottom
+            widgets::list(&mut c, t, f, actions_bottom, &[Row::new(&title).icon(GREEN, Icon::Install).subtitle(&detail).trail(Trail::None)]).bottom
         }
         other => {
             let mut row = Row::new(l.pick(texts::sukisu::CHECK));
             if !s.online() {
                 row = row.subtitle(l.pick(texts::update::WLAN_FIRST));
             }
-            let check = widgets::list(&mut c, t, f, actions.bottom, &[row]);
+            let check = widgets::list(&mut c, t, f, actions_bottom, &[row]);
             out.extend(hits(&check.rows, &[Action::CheckSukiSU]));
             match other {
                 SukiSUCheck::Failed(why) => widgets::footnote(&mut c, t, f, check.bottom, why),
@@ -526,13 +558,127 @@ pub fn sukisu(cx: &Ctx) -> Frame {
             }
         }
     };
-    let bottom = if info.kernel_matches() {
-        after
-    } else {
+    let bottom = if !info.kernel_matches() {
         widgets::footnote(&mut c, t, f, after, l.pick(texts::sukisu::REFUSE_NOTE))
+    } else if magisk_in {
+        widgets::footnote(&mut c, t, f, after, l.pick(texts::sukisu::MAGISK_FIRST))
+    } else {
+        after
     };
-    Frame::new(t, c, out, title, bottom)
+    // The modules under /data/adb are the Magisk page's too, and the two
+    // pages share the folder: each shows the list it read, and changing a
+    // module here refreshes the other page the same way.
+    let y = widgets::section(&mut c, t, f, bottom, l.pick(texts::magisk::MODULES));
+    if info.modules.is_empty() {
+        let none = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::magisk::NO_MODULES)).trail(Trail::None)]);
+        return Frame::new(t, c, out, title, none.bottom);
+    }
+    let y = module_rows(&mut c, t, f, l, s, &info.modules, &mut out, y, ModulePage::SukiSU);
+    let y = widgets::footnote(&mut c, t, f, y, l.pick(texts::magisk::NEXT_BOOT));
+    Frame::new(t, fit(c, t, y), out, title, top)
 }
+
+/// Which root page's module rows the shared renderer draws, as the SukiSU
+/// and Magisk pages act on the same folder but answer different actions.
+#[derive(Clone, Copy)]
+enum ModulePage {
+    SukiSU,
+    Magisk,
+}
+
+/// The modules a root page lists under /data/adb, one row a switch and a
+/// remove mark. A touched mark folds that row's remove submenu out below
+/// it — the module's name, that it is taken away the next start, and the
+/// swipe that asks for it — until a swipe confirms it or the mark is
+/// touched again. Returns the list's bottom.
+#[allow(clippy::too_many_arguments)]
+fn module_rows(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, s: &State, modules: &[MagiskModule], out: &mut Vec<Hit>, y: f32, page: ModulePage) -> f32 {
+    let details: Vec<String> = modules
+        .iter()
+        .map(|m| {
+            let state = match m.enabled {
+                true => l.pick(texts::magisk::ON),
+                false => l.pick(texts::magisk::OFF),
+            };
+            format!("{} · {}", m.version, state)
+        })
+        .collect();
+    let rows: Vec<Row> = modules.iter().zip(&details).map(|(m, detail)| Row::new(&m.name).subtitle(detail).trail(Trail::SwitchRemove(m.enabled))).collect();
+    let row_hit = |i: usize, on: bool| match page {
+        ModulePage::SukiSU => Action::SukiSUModuleEnabled { index: i, enabled: on },
+        ModulePage::Magisk => Action::MagiskEnabled { index: i, enabled: on },
+    };
+    let mark_hit = |i: usize| match page {
+        ModulePage::SukiSU => Action::SukiSUModuleRemove(i),
+        ModulePage::Magisk => Action::MagiskRemove(i),
+    };
+    let ask = |i: usize| match page {
+        ModulePage::SukiSU => Confirm::RemoveSukiSUModule(i),
+        ModulePage::Magisk => Confirm::RemoveMagiskModule(i),
+    };
+    let push_hits = |out: &mut Vec<Hit>, list: &Block, from: usize, to: usize| {
+        for j in from..to {
+            out.push(Hit { rect: list.rows[j - from], action: row_hit(j, !modules[j].enabled) });
+            out.push(Hit { rect: widgets::round_button(t, list.rows[j - from]), action: mark_hit(j) });
+        }
+    };
+    let armed = s.module_removing.filter(|&i| i < rows.len());
+    if let Some(i) = armed {
+        let top = widgets::list(c, t, f, y, &rows[..=i]);
+        push_hits(out, &top, 0, i + 1);
+        let sub = widgets::list(c, t, f, top.bottom + t.m.dp(16.0), &[Row::new(&modules[i].name).trail(Trail::Text(l.pick(texts::magisk::REMOVING)))]);
+        let (label, danger) = confirm_label(ask(i), s);
+        let track = widgets::confirm(c, t, f, sub.bottom + t.m.dp(24.0), label, danger, s.confirm);
+        out.push(Hit { rect: track, action: Action::Confirm(ask(i)) });
+        let rest = if i + 1 < rows.len() {
+            let rest = widgets::list(c, t, f, track.y + track.h + t.m.dp(16.0), &rows[i + 1..]);
+            push_hits(out, &rest, i + 1, rows.len());
+            rest.bottom
+        } else {
+            track.y + track.h
+        };
+        return rest;
+    }
+    let list = widgets::list(c, t, f, y, &rows);
+    push_hits(out, &list, 0, rows.len());
+    list.bottom
+}
+
+/// One of the Magisk page's one-click installs: the row that folds its
+/// submenu out, and, when it is open, what is installed and the swipe that
+/// patches the boot. `sukisu_in` greys the swipe away when SukiSU already
+/// gives the phone its root, as the two cannot both patch the boot.
+#[allow(clippy::too_many_arguments)]
+fn magisk_one_click(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, s: &State, info: &MagiskInfo, out: &mut Vec<Hit>, y: f32, channel: MagiskChannel, version: &str, sukisu_in: bool) -> f32 {
+    let title = match channel {
+        MagiskChannel::Stable => l.pick(texts::magisk::ONE_CLICK),
+        MagiskChannel::Alpha => l.pick(texts::magisk::ONE_CLICK_ALPHA),
+    };
+    let list = widgets::list(c, t, f, y, &[Row::new(title).subtitle(version).trail(Trail::Arrow)]);
+    out.extend(hits(&list.rows, &[Action::MagiskSubmenu(channel)]));
+    let mut y = list.bottom;
+    if s.magisk_expand != Some(channel) {
+        return y;
+    }
+    // The submenu: what is installed, and the swipe that patches the boot.
+    let status = match info.installed() {
+        true => format!("{}: {}", l.pick(texts::magisk::INSTALLED), info.version),
+        false => l.pick(texts::magisk::NOT_INSTALLED).to_string(),
+    };
+    y = widgets::list(c, t, f, y + t.m.dp(16.0), &[Row::new(l.pick(texts::magisk::INSTALLED)).trail(Trail::Text(&status))]).bottom;
+    if sukisu_in {
+        return widgets::footnote(c, t, f, y, l.pick(texts::magisk::SUKISU_FIRST));
+    }
+    let confirm = match channel {
+        MagiskChannel::Stable => Confirm::MagiskInstall,
+        MagiskChannel::Alpha => Confirm::MagiskInstallAlpha,
+    };
+    let (label, danger) = confirm_label(confirm, s);
+    let track = widgets::confirm(c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
+    out.push(Hit { rect: track, action: Action::Confirm(confirm) });
+    track.y + track.h
+}
+
 /// Magisk under /data/adb: the build the system carries, whether its
 /// channel has a newer one, and the modules with a switch each.
 pub fn magisk(cx: &Ctx) -> Frame {
@@ -551,35 +697,41 @@ pub fn magisk(cx: &Ctx) -> Frame {
         }
         None => return Frame::new(t, c, out, title, top),
     };
-    // No Magisk yet: offer the zip that installs it, as TWRP does.
+    // No Magisk yet: name the build the recovery carries to patch with,
+    // so a default version shows, and offer it by sliding a track, as the
+    // SukiSU page does. The zip is still there for a build the recovery
+    // does not carry.
+    // Installing patches the boot, so it waits for a swipe to confirm, as
+    // the other irreversible controls do. The swipe is held under the
+    // one-click row's submenu, and greys away when SukiSU already gives the
+    // phone its root, since the two cannot both patch the boot.
+    let sukisu_in = matches!(&s.sukisu, Some(Ok(k)) if k.installed == SukiSUInstall::Yes);
     if !info.installed() {
-        let none = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::magisk::NONE)).icon(GREEN, Icon::Install).trail(Trail::Arrow)]);
-        out.extend(hits(&none.rows, &[Action::Open(Screen::Choose(Place::Storage))]));
-        let note = widgets::footnote(&mut c, t, f, none.bottom, l.pick(texts::magisk::INSTALL_NOTE));
+        let mut y = y;
+        if let Some((v, _)) = &info.bundled_stable {
+            y = magisk_one_click(&mut c, t, f, l, s, info, &mut out, y, MagiskChannel::Stable, v, sukisu_in);
+        }
+        if let Some((v, _)) = &info.bundled_alpha {
+            y = magisk_one_click(&mut c, t, f, l, s, info, &mut out, y + t.m.dp(16.0), MagiskChannel::Alpha, v, sukisu_in);
+        }
+        let list = widgets::list(&mut c, t, f, y + t.m.dp(24.0), &[Row::new(l.pick(texts::magisk::NONE)).icon(GREEN, Icon::Install).trail(Trail::Arrow)]);
+        out.extend(hits(&list.rows, &[Action::Open(Screen::Choose(Place::Storage))]));
+        let note = widgets::footnote(&mut c, t, f, list.bottom, l.pick(texts::magisk::INSTALL_NOTE));
         return Frame::new(t, fit(c, t, note), out, title, top);
     }
-    // Installed: show the build, offer one-click install over it and a zip.
-    let build = vec![Row::new(l.pick(texts::magisk::INSTALLED)).trail(Trail::Value(&info.version))];
-    let y = widgets::list(&mut c, t, f, y, &build).bottom;
-    let actions = widgets::list(
-        &mut c,
-        t,
-        f,
-        y,
-        &[
-            Row::new(l.pick(texts::magisk::ONE_CLICK)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
-            Row::new(l.pick(texts::magisk::ONE_CLICK_ALPHA)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
-            Row::new(l.pick(texts::magisk::REINSTALL)).icon(GREEN, Icon::Install).trail(Trail::Arrow),
-        ],
-    );
-    out.extend(hits(
-        &actions.rows,
-        &[
-            Action::InstallMagisk(MagiskChannel::Stable),
-            Action::InstallMagisk(MagiskChannel::Alpha),
-            Action::Open(Screen::Choose(Place::Storage)),
-        ],
-    ));
+    // Installed: show the build, offer one-click install over it by the
+    // row that folds its submenu out, and a zip. The one-click rows name
+    // the build they patch with, as a default.
+    let build = vec![Row::new(l.pick(texts::magisk::INSTALLED)).trail(Trail::Text(&info.version))];
+    let mut y = widgets::list(&mut c, t, f, y, &build).bottom;
+    if let Some((v, _)) = &info.bundled_stable {
+        y = magisk_one_click(&mut c, t, f, l, s, info, &mut out, y + t.m.dp(24.0), MagiskChannel::Stable, v, sukisu_in);
+    }
+    if let Some((v, _)) = &info.bundled_alpha {
+        y = magisk_one_click(&mut c, t, f, l, s, info, &mut out, y + t.m.dp(16.0), MagiskChannel::Alpha, v, sukisu_in);
+    }
+    let actions = widgets::list(&mut c, t, f, y + t.m.dp(24.0), &[Row::new(l.pick(texts::magisk::REINSTALL)).icon(GREEN, Icon::Install).trail(Trail::Arrow)]);
+    out.extend(hits(&actions.rows, &[Action::Open(Screen::Choose(Place::Storage))]));
     let y = actions.bottom;
     // Asking the channel for a newer build, as the Skyward page does.
     let y = match &s.magisk_check {
@@ -609,33 +761,8 @@ pub fn magisk(cx: &Ctx) -> Frame {
         let none = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::magisk::NO_MODULES)).trail(Trail::None)]);
         return Frame::new(t, c, out, title, none.bottom);
     }
-    let details: Vec<String> = info
-        .modules
-        .iter()
-        .map(|m| {
-            let state = match m.enabled {
-                true => l.pick(texts::magisk::ON),
-                false => l.pick(texts::magisk::OFF),
-            };
-            format!("{} · {}", m.version, state)
-        })
-        .collect();
-    let rows: Vec<Row> = info
-        .modules
-        .iter()
-        .zip(&details)
-        .map(|(m, detail)| Row::new(&m.name).subtitle(detail).trail(Trail::SwitchRemove(m.enabled)))
-        .collect();
-    let list = widgets::list(&mut c, t, f, y, &rows);
-    for (i, module) in info.modules.iter().enumerate() {
-        out.push(Hit {
-            rect: list.rows[i],
-            action: Action::MagiskEnabled { index: i, enabled: !module.enabled },
-        });
-        // The row's round button asks Magisk to take the module away.
-        out.push(Hit { rect: widgets::round_button(t, list.rows[i]), action: Action::MagiskRemove(i) });
-    }
-    let y = widgets::footnote(&mut c, t, f, list.bottom, l.pick(texts::magisk::NEXT_BOOT));
+    let y = module_rows(&mut c, t, f, l, s, &info.modules, &mut out, y, ModulePage::Magisk);
+    let y = widgets::footnote(&mut c, t, f, y, l.pick(texts::magisk::NEXT_BOOT));
     Frame::new(t, fit(c, t, y), out, title, top)
 }
 

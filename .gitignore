@@ -19,3 +19,7 @@ notes/
 out/
 stock/
 tools/
+
+# A GitHub token a build is made with stays outside the repository;
+# keep one named the same as this from ever being tracked.
+devices/*/github-token

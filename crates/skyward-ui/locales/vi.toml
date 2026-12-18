@@ -562,6 +562,7 @@ failed = "Không lưu được ảnh chụp màn hình: {why}"
 not_kept = "Không đưa được ảnh chụp màn hình đã giữ vào thư viện: {why}"
 
 [confirm]
+remove_module = 'Trượt để gỡ mô-đun'
 install = "Trượt để cài"
 repair = "Trượt để sửa"
 change = "Trượt để đổi"
@@ -582,6 +583,10 @@ merge = "Trượt để hợp nhất"
 fix = "Trượt để sửa"
 switch_and_reboot = "Trượt để chuyển và khởi động lại"
 remove = "Trượt để gỡ"
+sukisu_install = "Trượt để cài SukiSU"
+sukisu_uninstall = "Trượt để gỡ SukiSU"
+magisk_install = "Trượt để cài Magisk"
+magisk_install_alpha = "Trượt để cài Magisk (alpha)"
 
 [page]
 home = "Trang chủ"
@@ -1572,6 +1577,7 @@ usb_drive_format = "Hãy dùng ổ USB định dạng FAT32 hoặc exFAT. {why}"
 # modules it manages.
 
 [magisk]
+removing = 'Sẽ bị gỡ ở lần khởi động hệ thống tiếp theo'
 build = "Bản dựng"
 installed = "Đã cài"
 none = "Không có Magisk trong /data/adb"
@@ -1588,6 +1594,8 @@ one_click_alpha = "Cài đặt một chạm (alpha)"
 new_version = "Có Magisk {version} mới hơn"
 
 
+not_installed = "Chưa cài đặt"
+sukisu_first = "Gỡ SukiSU trước khi cài Magisk"
 [sukisu]
 status = "Trạng thái"
 none = "Recovery không có hình ảnh SukiSU"
@@ -1597,8 +1605,11 @@ running = "Thiết bị này đang chạy nhân"
 matching = "Kiểm tra nhân"
 kernel_ok = "khớp"
 kernel_mismatch = "không khớp"
-install = "Cài SukiSU"
-uninstall = "Gỡ SukiSU"
+installed = "SukiSU"
+installed_yes = "đã cài"
+installed_no = "chưa cài"
+installed_unknown = "không xác định được"
 refuse_note = "Nhân của thiết bị này không phải nhân mà hình ảnh được tạo cho. Việc ghi sẽ bị từ chối: hình ảnh chứa init_boot của nhân khác và thiết bị có thể không khởi động lại được."
 check = "Kiểm tra bản cập nhật"
 new_version = "Có phiên bản SukiSU {version} mới hơn; hãy ghép lại init boot đã vá để sử dụng"
+magisk_first = "Gỡ Magisk trước khi cài SukiSU"

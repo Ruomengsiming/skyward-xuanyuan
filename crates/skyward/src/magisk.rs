@@ -42,7 +42,41 @@ pub struct Module {
 /// phone without Magisk gives an error naming what was missing.
 pub fn installed() -> Result<Installed> {
     let script = Path::new(MAGISK).join("util_functions.sh");
-    let text = fs::read_to_string(&script).with_context(|| format!("read {}", script.display()))?;
+    read_util_functions(&script)
+}
+
+/// The Magisk build the recovery itself carries to patch with, for
+/// `channel`: the tools the packer put beside `boot_patch.sh` name it. A
+/// recovery that carries no such tools gives an error naming what was
+/// missing. The page shows this as a build one can install without asking
+/// the channel. The recovery reads it on the device only, so it is gated
+/// like the UI that asks for it.
+#[cfg(target_os = "android")]
+pub fn bundled(channel: Channel) -> Result<Installed> {
+    bundled_at(channel, Path::new("/"))
+}
+
+/// `bundled`, rooted at `root`: on the phone the tools live under
+/// `/system/bin`, which a test points at a temporary folder instead.
+#[cfg(any(target_os = "android", test))]
+fn bundled_at(channel: Channel, root: &Path) -> Result<Installed> {
+    let at = if channel.tools().starts_with('/') {
+        root.join(&channel.tools()[1..])
+    } else {
+        root.join(channel.tools())
+    };
+    read_util_functions(&at.join("util_functions.sh"))
+}
+
+/// The build the Magisk scripts at `script` name.
+fn read_util_functions(script: &Path) -> Result<Installed> {
+    let text = fs::read_to_string(script).with_context(|| format!("read {}", script.display()))?;
+    parse_util_functions(&text)
+}
+
+/// What Magisk's scripts name a build: the two lines they write beside
+/// each other.
+fn parse_util_functions(text: &str) -> Result<Installed> {
     let mut version = None;
     let mut version_code = None;
     for line in text.lines() {
@@ -271,5 +305,22 @@ mod tests {
         assert!(set_enabled("../..", true).is_err());
         assert!(set_enabled("a/b", false).is_err());
         assert!(mark_remove("").is_err());
+    }
+
+    #[test]
+    fn a_channel_s_tools_name_the_build_they_carry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools = tmp.path().join("system/bin/magisk");
+        fs::create_dir_all(&tools).unwrap();
+        fs::write(tools.join("util_functions.sh"), "MAGISK_VER=30.7\nMAGISK_VER_CODE=30700\n").unwrap();
+        let b = bundled_at(Channel::Stable, tmp.path()).unwrap();
+        assert_eq!(b.version, "30.7");
+        assert_eq!(b.version_code, 30700);
+    }
+
+    #[test]
+    fn a_channel_with_no_tools_carries_no_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(bundled_at(Channel::Alpha, tmp.path()).is_err());
     }
 }

@@ -562,6 +562,7 @@ failed = "Screenshot konnte nicht gespeichert werden: {why}"
 not_kept = "Aufbewahrte Screenshots kamen nicht in die Galerie: {why}"
 
 [confirm]
+remove_module = 'Zum Entfernen des Moduls schieben'
 install = "Zum Installieren schieben"
 repair = "Zum Reparieren schieben"
 change = "Zum Ändern schieben"
@@ -582,6 +583,10 @@ merge = "Zum Mergen schieben"
 fix = "Zum Reparieren schieben"
 switch_and_reboot = "Zum Wechseln und Neustarten schieben"
 remove = "Zum Entfernen schieben"
+sukisu_install = "Zum Installieren von SukiSU schieben"
+sukisu_uninstall = "Zum Entfernen von SukiSU schieben"
+magisk_install = "Zum Installieren von Magisk schieben"
+magisk_install_alpha = "Zum Installieren von Magisk (Alpha) schieben"
 
 [page]
 home = "Startseite"
@@ -1572,6 +1577,7 @@ usb_drive_format = "Nutze einen USB-Stick, der mit FAT32 oder exFAT formatiert i
 # modules it manages.
 
 [magisk]
+removing = 'Wird beim nächsten Start des Systems entfernt'
 build = "Build"
 installed = "Installiert"
 none = "Kein Magisk unter /data/adb"
@@ -1588,6 +1594,8 @@ one_click_alpha = "Ein-Klick-Installation (Alpha)"
 new_version = "Neueres Magisk {version} verfügbar"
 
 
+not_installed = "Nicht installiert"
+sukisu_first = "Deinstallieren Sie zuerst SukiSU, bevor Sie Magisk installieren"
 [sukisu]
 status = "Status"
 none = "Die Recovery enthält kein SukiSU-Abbild"
@@ -1597,8 +1605,11 @@ running = "Dieses Gerät läuft mit"
 matching = "Kernelprüfung"
 kernel_ok = "stimmt überein"
 kernel_mismatch = "stimmt nicht überein"
-install = "SukiSU installieren"
-uninstall = "SukiSU entfernen"
+installed = "SukiSU"
+installed_yes = "installiert"
+installed_no = "nicht installiert"
+installed_unknown = "unbekannt"
 refuse_note = "Der Kernel dieses Geräts ist nicht derjenige, für den das Abbild gebaut wurde. Das Schreiben wird abgelehnt: Es handelt sich um ein init_boot für einen anderen Kernel, und das Gerät würde vermutlich nicht mehr starten."
 check = "Nach Updates suchen"
 new_version = "Neueres SukiSU {version} ist verfügbar; bauen Sie die gepatchte Init-Boot neu, um es zu verwenden"
+magisk_first = "Deinstallieren Sie zuerst Magisk, bevor Sie SukiSU installieren"

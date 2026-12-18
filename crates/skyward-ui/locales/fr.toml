@@ -567,6 +567,7 @@ failed = "Impossible d’enregistrer la capture\u00A0: {why}"
 not_kept = "Les captures conservées n’ont pas pu aller dans la galerie\u00A0: {why}"
 
 [confirm]
+remove_module = 'Glissez pour retirer le module'
 install = "Glisser pour installer"
 repair = "Glisser pour réparer"
 change = "Glisser pour changer"
@@ -587,6 +588,10 @@ merge = "Glisser pour fusionner"
 fix = "Glisser pour corriger"
 switch_and_reboot = "Glisser pour basculer et redémarrer"
 remove = "Glisser pour supprimer"
+sukisu_install = "Glisser pour installer SukiSU"
+sukisu_uninstall = "Glisser pour supprimer SukiSU"
+magisk_install = "Glisser pour installer Magisk"
+magisk_install_alpha = "Glisser pour installer Magisk (alpha)"
 
 [page]
 home = "Accueil"
@@ -1586,6 +1591,7 @@ usb_drive_format = "Utilisez une clé USB formatée en FAT32 ou exFAT. {why}"
 # modules it manages.
 
 [magisk]
+removing = 'Sera retiré au prochain démarrage du système'
 build = "Version"
 installed = "Installé"
 none = "Pas de Magisk sous /data/adb"
@@ -1602,6 +1608,8 @@ one_click_alpha = "Installation en un clic (alpha)"
 new_version = "Magisk {version} plus récente disponible"
 
 
+not_installed = "Non installé"
+sukisu_first = "Désinstallez SukiSU avant d'installer Magisk"
 [sukisu]
 status = "État"
 none = "Le récupérateur ne contient pas d'image SukiSU"
@@ -1611,8 +1619,11 @@ running = "Ce téléphone exécute"
 matching = "Vérification du noyau"
 kernel_ok = "conforme"
 kernel_mismatch = "non conforme"
-install = "Installer SukiSU"
-uninstall = "Supprimer SukiSU"
+installed = "SukiSU"
+installed_yes = "installé"
+installed_no = "non installé"
+installed_unknown = "indéterminable"
 refuse_note = "Le noyau de ce téléphone n'est pas celui pour lequel l'image a été construite. L'écriture est refusée : l'image contient un init_boot destiné à un autre noyau, et le téléphone pourrait ne plus démarrer."
 check = "Rechercher des mises à jour"
 new_version = "Une version plus récente de SukiSU {version} est disponible ; reprenez l'init boot corrigé pour l'utiliser"
+magisk_first = "Désinstallez Magisk avant d'installer SukiSU"

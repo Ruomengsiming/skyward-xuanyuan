@@ -673,9 +673,18 @@ impl App {
                 return vec![Effect::MagiskEnabled { id: module.id.clone(), enabled }];
             }
             Action::MagiskRemove(index) => {
-                let Some(Ok(info)) = &self.state.magisk else { return Vec::new() };
-                let Some(module) = info.modules.get(index) else { return Vec::new() };
-                return vec![Effect::MagiskRemove(module.id.clone())];
+                if !matches!(self.state.magisk, Some(Ok(ref info)) if info.modules.get(index).is_some()) {
+                    return Vec::new();
+                }
+                // Removing takes a module's files away the next start, so
+                // the row folds its submenu out instead of going ahead: a
+                // swipe of the track inside it is what asks for it.
+                self.state.module_removing = match self.state.module_removing {
+                    Some(open) if open == index => None,
+                    _ => Some(index),
+                };
+                self.state.confirm = 0.0;
+                self.refresh();
             }
             Action::CheckMagisk => {
                 if matches!(self.state.magisk_check, MagiskCheck::Idle | MagiskCheck::Failed(_)) {
@@ -683,14 +692,39 @@ impl App {
                     return vec![Effect::CheckMagisk];
                 }
             }
-            Action::InstallMagisk(channel) => return vec![Effect::InstallMagisk(channel)],
-            Action::InstallSukiSU => return vec![Effect::InstallSukiSU],
-            Action::UninstallSukiSU => return vec![Effect::UninstallSukiSU],
+            Action::MagiskSubmenu(channel) => {
+                self.state.magisk_expand = match self.state.magisk_expand {
+                    Some(open) if open == channel => None,
+                    _ => Some(channel),
+                };
+                self.refresh();
+            }
             Action::CheckSukiSU => {
                 if matches!(self.state.sukisu_check, SukiSUCheck::Idle | SukiSUCheck::Failed(_)) {
                     self.state.sukisu_check = SukiSUCheck::Asking;
                     return vec![Effect::CheckSukiSU];
                 }
+            }
+            // The SukiSU page lists the modules the Magisk page lists, but
+            // from the list it read itself, and a module changed there must
+            // show up here: both pages act on the same folder by id.
+            Action::SukiSUModuleEnabled { index, enabled } => {
+                let Some(Ok(info)) = &self.state.sukisu else { return Vec::new() };
+                let Some(module) = info.modules.get(index) else { return Vec::new() };
+                return vec![Effect::MagiskEnabled { id: module.id.clone(), enabled }];
+            }
+            Action::SukiSUModuleRemove(index) => {
+                if !matches!(self.state.sukisu, Some(Ok(ref info)) if info.modules.get(index).is_some()) {
+                    return Vec::new();
+                }
+                // The SukiSU page's rows fold the same remove submenu the
+                // Magisk page's do, as both act on the same folder.
+                self.state.module_removing = match self.state.module_removing {
+                    Some(open) if open == index => None,
+                    _ => Some(index),
+                };
+                self.state.confirm = 0.0;
+                self.refresh();
             }
             Action::Unavailable(text) => self.say(text, now),
         }
@@ -1015,6 +1049,54 @@ impl App {
                     fx.push(Effect::InstallSystem { size: choice.sizes[choice.size] });
                     self.state.install = Install::Systeming { name: choice.name.clone(), stage: None };
                     self.refresh();
+                }
+            }
+            // The page greys the track out when the phone's kernel is not
+            // the one the image was built for, so a knob that reaches the
+            // end here is for the kernel the image fits: the effect writes
+            // the patched init boot, or the stock one over it. Magisk and
+            // SukiSU both patch the boot to give root, so only one may be
+            // in: installing SukiSU over Magisk is refused until Magisk is
+            // taken out.
+            Confirm::SukiSUInstall => {
+                if matches!(&self.state.magisk, Some(Ok(m)) if m.installed()) {
+                    self.say(l.pick(texts::sukisu::MAGISK_FIRST), now);
+                } else {
+                    fx.push(Effect::InstallSukiSU);
+                }
+            }
+            Confirm::SukiSUUninstall => fx.push(Effect::UninstallSukiSU),
+            // Patching the boot waits for a swipe as the SukiSU page's
+            // does: the page offers a track for each channel the recovery
+            // carries, and a slid knob names the channel with the effect.
+            // Installing Magisk over an installed SukiSU is refused the
+            // same way, and for the same reason.
+            Confirm::MagiskInstall | Confirm::MagiskInstallAlpha => {
+                if matches!(&self.state.sukisu, Some(Ok(s)) if s.installed == SukiSUInstall::Yes) {
+                    self.say(l.pick(texts::magisk::SUKISU_FIRST), now);
+                } else {
+                    let channel = match which {
+                        Confirm::MagiskInstall => MagiskChannel::Stable,
+                        _ => MagiskChannel::Alpha,
+                    };
+                    fx.push(Effect::InstallMagisk(channel));
+                }
+            }
+            // A module's row folds its remove submenu out on a touch, and a
+            // swipe of the track inside it is what takes the module away,
+            // as the install tracks do: the folder both pages act on.
+            Confirm::RemoveSukiSUModule(index) => {
+                let id = self.state.sukisu.as_ref().and_then(|r| r.as_ref().ok()).and_then(|info| info.modules.get(index)).map(|m| m.id.clone());
+                if let Some(id) = id {
+                    self.state.module_removing = None;
+                    fx.push(Effect::MagiskRemove(id));
+                }
+            }
+            Confirm::RemoveMagiskModule(index) => {
+                let id = self.state.magisk.as_ref().and_then(|r| r.as_ref().ok()).and_then(|info| info.modules.get(index)).map(|m| m.id.clone());
+                if let Some(id) = id {
+                    self.state.module_removing = None;
+                    fx.push(Effect::MagiskRemove(id));
                 }
             }
         }

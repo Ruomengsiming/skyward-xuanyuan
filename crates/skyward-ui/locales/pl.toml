@@ -572,6 +572,7 @@ failed = "Nie udało się zapisać zrzutu ekranu: {why}"
 not_kept = "Zachowane zrzuty ekranu nie trafiły do galerii: {why}"
 
 [confirm]
+remove_module = 'Przesuń, aby usunąć moduł'
 install = "Przesuń, aby zainstalować"
 repair = "Przesuń, aby naprawić"
 change = "Przesuń, aby zmienić"
@@ -592,6 +593,10 @@ merge = "Przesuń, aby scalić"
 fix = "Przesuń, aby naprawić"
 switch_and_reboot = "Przesuń: przełącz i zrestartuj"
 remove = "Przesuń, aby usunąć"
+sukisu_install = "Przesuń, aby zainstalować SukiSU"
+sukisu_uninstall = "Przesuń, aby usunąć SukiSU"
+magisk_install = "Przesuń, aby zainstalować Magisk"
+magisk_install_alpha = "Przesuń, aby zainstalować Magisk (alpha)"
 
 [page]
 home = "Ekran główny"
@@ -1600,6 +1605,7 @@ usb_drive_format = "Użyj dysku USB sformatowanego jako FAT32 lub exFAT. {why}"
 # modules it manages.
 
 [magisk]
+removing = 'Zostanie usunięty przy następnym uruchomieniu systemu'
 build = "Wersja"
 installed = "Zainstalowany"
 none = "Brak Magisk w /data/adb"
@@ -1616,6 +1622,8 @@ one_click_alpha = "Instalacja jednym kliknięciem (alpha)"
 new_version = "Dostępna nowsza Magisk {version}"
 
 
+not_installed = "Nie zainstalowano"
+sukisu_first = "Odinstaluj SukiSU przed instalacją Magisk"
 [sukisu]
 status = "Status"
 none = "Recovery nie zawiera obrazu SukiSU"
@@ -1625,8 +1633,11 @@ running = "To urządzenie działa na jądrze"
 matching = "Sprawdzenie jądra"
 kernel_ok = "zgodne"
 kernel_mismatch = "niezgodne"
-install = "Zainstaluj SukiSU"
-uninstall = "Usuń SukiSU"
+installed = "SukiSU"
+installed_yes = "zainstalowany"
+installed_no = "niezainstalowany"
+installed_unknown = "nie da się ustalić"
 refuse_note = "Jądro tego urządzenia nie jest tym, dla którego stworzono obraz. Zapis zostanie odrzucony: obraz zawiera init_boot dla innego jądra, a urządzenie może nie uruchomić się ponownie."
 check = "Szukaj aktualizacji"
 new_version = "Dostępna jest nowsza wersja SukiSU {version}; przebuduj załatane init boot, aby z niej skorzystać"
+magisk_first = "Odinstaluj Magisk przed instalacją SukiSU"

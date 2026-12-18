@@ -122,6 +122,7 @@ impl App {
         }
         self.stack.pop();
         self.state.confirm = 0.0;
+        self.state.module_removing = None;
         self.settle_page();
         self.refresh();
         // Coming back to the list of backups looks for them again: one may

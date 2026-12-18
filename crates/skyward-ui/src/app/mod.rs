@@ -270,6 +270,20 @@ pub enum Confirm {
     RemoveSystem,
     /// Install the system the installer holds with the room chosen.
     InstallSystem,
+    /// Flash the SukiSU init boot the recovery carries.
+    SukiSUInstall,
+    /// Put the stock init boot back, removing SukiSU.
+    SukiSUUninstall,
+    /// Patch the boot with the stable Magisk the recovery carries.
+    MagiskInstall,
+    /// Patch the boot with the alpha Magisk the recovery carries.
+    MagiskInstallAlpha,
+    /// Take the module the SukiSU page's row asks for away, by its place
+    /// in the list.
+    RemoveSukiSUModule(usize),
+    /// Take the module the Magisk page's row asks for away, by its place
+    /// in the list.
+    RemoveMagiskModule(usize),
 }
 
 /// What a control does when touched.
@@ -480,18 +494,18 @@ pub enum Action {
     /// Ask Magisk to remove the module at this place in the list at its
     /// next start.
     MagiskRemove(usize),
-    /// Patch the system slot's boot with Magisk in one step, on the
-    /// channel this names.
-    InstallMagisk(MagiskChannel),
     /// Ask Magisk's channel for the newest stable build.
     CheckMagisk,
-    /// Write the SukiSU init boot the recovery carries into the system
-    /// slot, once the phone's kernel is the one it was built for.
-    InstallSukiSU,
-    /// Put the stock init boot back, taking SukiSU out again.
-    UninstallSukiSU,
+    /// Fold the Magisk page's one-click install submenu for this channel
+    /// open or shut.
+    MagiskSubmenu(MagiskChannel),
     /// Ask SukiSU-Nova's releases for a newer build.
     CheckSukiSU,
+    /// Turn the module at this place in the SukiSU page's list on or off.
+    SukiSUModuleEnabled { index: usize, enabled: bool },
+    /// Ask the module at this place in the SukiSU page's list to be taken
+    /// away at its next start.
+    SukiSUModuleRemove(usize),
     /// A control whose work is not wired up yet; touching it says so.
     Unavailable(&'static str),
 }

@@ -2838,8 +2838,9 @@ impl Pages<'_> {
 
     /// Magisk's build and modules under /data/adb, as the Magisk page shows
     /// them; a phone without Magisk says so rather than failing the page.
-    fn read_magisk() -> Result<(String, i64, Vec<skyward_ui::app::MagiskModule>), String> {
-        let installed = crate::magisk::installed().map_err(|e| format!("{e:#}"))?;
+    fn read_magisk() -> Result<(String, i64, Vec<skyward_ui::app::MagiskModule>, Option<(String, i64)>, Option<(String, i64)>), String> {
+        let bundled = |channel: crate::magisk::Channel| crate::magisk::bundled(channel).ok().map(|i| (i.version, i.version_code));
+        let (bundled_stable, bundled_alpha) = (bundled(crate::magisk::Channel::Stable), bundled(crate::magisk::Channel::Alpha));
         let modules = crate::magisk::modules()
             .map_err(|e| format!("{e:#}"))?
             .into_iter()
@@ -2851,17 +2852,45 @@ impl Pages<'_> {
                 enabled: m.enabled,
             })
             .collect();
-        Ok((installed.version, installed.version_code, modules))
+        // A phone without Magisk has no build of its own, but the recovery
+        // still carries one to patch with: that is the default the page
+        // names, so it is given even with nothing under /data/adb.
+        let (version, version_code) = match crate::magisk::installed() {
+            Ok(i) => (i.version, i.version_code),
+            Err(_) => (String::new(), 0),
+        };
+        Ok((version, version_code, modules, bundled_stable, bundled_alpha))
     }
-    /// What the recovery carries of SukiSU and what kernel the phone runs:
-    /// the page says plainly when the kernel is not the one the image is for.
-    fn read_sukisu() -> Result<skyward_ui::app::SukiSUInfo, String> {
-        let s = crate::sukisu::state().map_err(|e| format!("{e:#}"))?;
+    /// What the recovery carries of SukiSU, what kernel the phone runs,
+    /// and whether the slot's init boot is the patched image: the page
+    /// says plainly when the kernel is not the one the image is for.
+    fn read_sukisu(slot: &str) -> Result<skyward_ui::app::SukiSUInfo, String> {
+        let s = crate::sukisu::state(slot).map_err(|e| format!("{e:#}"))?;
+        // The SukiSU page shows the module list the Magisk page manages;
+        // a list that cannot be read is not the page's failure, so it is
+        // left empty rather than failing the whole read.
+        let modules = crate::magisk::modules()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| skyward_ui::app::MagiskModule {
+                id: m.id,
+                name: m.name,
+                version: m.version,
+                description: m.description,
+                enabled: m.enabled,
+            })
+            .collect();
         Ok(skyward_ui::app::SukiSUInfo {
             patched: s.patched,
             stock: s.stock,
             expected_kernel: s.expected_kernel,
             kernel: s.kernel,
+            installed: match s.installed {
+                crate::sukisu::Installed::Yes => skyward_ui::app::SukiSUInstall::Yes,
+                crate::sukisu::Installed::No => skyward_ui::app::SukiSUInstall::No,
+                crate::sukisu::Installed::Unknown => skyward_ui::app::SukiSUInstall::Unknown,
+            },
+            modules,
         })
     }
     /// Do what a page asks for, and give what the pages ask for in answer
@@ -3006,11 +3035,21 @@ impl Pages<'_> {
                 self.app.magisk_checked(answer.map_err(|e| format!("{e:#}")));
             }
             Effect::MagiskEnabled { id, enabled } => match crate::magisk::set_enabled(&id, enabled) {
-                Ok(()) => self.app.magisk_read(Self::read_magisk()),
+                Ok(()) => {
+                    self.app.magisk_read(Self::read_magisk());
+                    // The two pages share the module list, so a change the
+                    // Magisk page made is reflected on the SukiSU page too.
+                    let slot = self.info.slot.map(|s| s.suffix()).unwrap_or("_a");
+                    self.app.sukisu_read(Self::read_sukisu(slot));
+                }
                 Err(e) => self.app.magisk_failed(format!("{e:#}"), now),
             },
             Effect::MagiskRemove(id) => match crate::magisk::mark_remove(&id) {
-                Ok(()) => self.app.magisk_read(Self::read_magisk()),
+                Ok(()) => {
+                    self.app.magisk_read(Self::read_magisk());
+                    let slot = self.info.slot.map(|s| s.suffix()).unwrap_or("_a");
+                    self.app.sukisu_read(Self::read_sukisu(slot));
+                }
                 Err(e) => self.app.magisk_failed(format!("{e:#}"), now),
             },
             Effect::InstallMagisk(channel) => {
@@ -3033,7 +3072,10 @@ impl Pages<'_> {
                     }
                 }
             }
-            Effect::ReadSukiSU => self.app.sukisu_read(Self::read_sukisu()),
+            Effect::ReadSukiSU => {
+                let slot = self.info.slot.map(|s| s.suffix()).unwrap_or("_a");
+                self.app.sukisu_read(Self::read_sukisu(slot));
+            }
             Effect::CheckSukiSU => {
                 let running = crate::sukisu::version().unwrap_or_default();
                 let agent = skyward_net::http::agent(self.servers.clone());
@@ -3050,7 +3092,7 @@ impl Pages<'_> {
                     Ok(note) => {
                         skyward_sys::kmsg(&format!("sukisu install: {note}"))?;
                         self.app.sukisu_done(Ok(note), now);
-                        self.app.sukisu_read(Self::read_sukisu());
+                        self.app.sukisu_read(Self::read_sukisu(slot));
                     }
                     Err(e) => {
                         skyward_sys::kmsg(&format!("sukisu install failed: {e:#}"))?;
@@ -3064,7 +3106,7 @@ impl Pages<'_> {
                     Ok(note) => {
                         skyward_sys::kmsg(&format!("sukisu uninstall: {note}"))?;
                         self.app.sukisu_done(Ok(note), now);
-                        self.app.sukisu_read(Self::read_sukisu());
+                        self.app.sukisu_read(Self::read_sukisu(slot));
                     }
                     Err(e) => {
                         skyward_sys::kmsg(&format!("sukisu uninstall failed: {e:#}"))?;

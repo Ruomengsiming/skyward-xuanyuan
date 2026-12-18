@@ -647,6 +647,7 @@ not_kept = "Kept screenshots couldn't go to the gallery: {why}"
 
 # The swipe-to-confirm controls.
 [confirm]
+remove_module = 'Slide to remove module'
 install = "Slide to install"
 repair = "Slide to repair"
 change = "Slide to change"
@@ -667,6 +668,10 @@ merge = "Slide to merge"
 fix = "Slide to fix"
 switch_and_reboot = "Slide to switch and reboot"
 remove = "Slide to remove"
+sukisu_install = "Slide to install SukiSU"
+sukisu_uninstall = "Slide to remove SukiSU"
+magisk_install = "Slide to install Magisk"
+magisk_install_alpha = "Slide to install Magisk (alpha)"
 
 # What pages are called, both on the rows that open them and in their own
 # titles.
@@ -1815,6 +1820,7 @@ usb_drive_format = "Use a USB drive formatted as FAT32 or exFAT. {why}"
 # modules it manages.
 
 [magisk]
+removing = 'Removes at the next start of the system'
 build = "Build"
 installed = "Installed"
 none = "No Magisk under /data/adb"
@@ -1831,6 +1837,8 @@ one_click_alpha = "One-click install (alpha)"
 new_version = "Newer Magisk {version} is available"
 
 
+not_installed = "Not installed"
+sukisu_first = "Uninstall SukiSU before installing Magisk"
 [sukisu]
 status = "Status"
 none = "The recovery carries no SukiSU image"
@@ -1840,8 +1848,11 @@ running = "This phone runs"
 matching = "Kernel check"
 kernel_ok = "matches"
 kernel_mismatch = "does not match"
-install = "Install SukiSU"
-uninstall = "Remove SukiSU"
+installed = "SukiSU"
+installed_yes = "installed"
+installed_no = "not installed"
+installed_unknown = "cannot tell"
 refuse_note = "The kernel this phone runs is not the one the image is built for. Flushing it is refused: the init boot it carries is for the other kernel, and the phone may not boot."
 check = "Check for updates"
 new_version = "Newer SukiSU {version} is available; rebuild the patched init boot to use it"
+magisk_first = "Uninstall Magisk before installing SukiSU"

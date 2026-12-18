@@ -10,6 +10,20 @@ pub const LATEST: &str = "https://api.github.com/repos/Ruomengsiming/skyward-xua
 /// The version of GitHub's API the answer is read as.
 const API_VERSION: &str = "2022-11-28";
 
+/// The token a build was made with, as its build exported
+/// `SKYWARD_GITHUB_TOKEN`; none when it did not. A token raises how
+/// many questions GitHub answers from one address, so a build that has
+/// one is not turned away as one that does not.
+pub const TOKEN: Option<&str> = option_env!("SKYWARD_GITHUB_TOKEN");
+
+/// The `Authorization` a request to GitHub carries for the token
+/// `token` gives: `Bearer` and the token. None when there is no token,
+/// or it is empty.
+pub fn authorization(token: Option<&str>) -> Option<String> {
+    let token = token.filter(|token| !token.is_empty())?;
+    Some(format!("Bearer {token}"))
+}
+
 /// The newest release, as the build of Skyward that asked sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Newest {
@@ -95,11 +109,15 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
 /// Ask GitHub for Skyward's newest release, and its zip for the phone
 /// `codename` names, as the build of version `running`.
 pub fn ask(agent: &ureq::Agent, codename: &str, running: &str) -> Result<Newest> {
-    let mut response = agent
+    let mut request = agent
         .get(LATEST)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", API_VERSION)
-        .header("User-Agent", format!("Skyward/{running}"))
+        .header("User-Agent", format!("Skyward/{running}"));
+    if let Some(authorized) = authorization(TOKEN) {
+        request = request.header("Authorization", authorized);
+    }
+    let mut response = request
         .call()
         .with_context(|| format!("ask {LATEST}"))?;
     let status = response.status();
@@ -114,11 +132,15 @@ pub fn ask(agent: &ureq::Agent, codename: &str, running: &str) -> Result<Newest>
 /// the build of version `running` that asks for it on: a short-lived
 /// address of the file itself, away from github.com.
 pub fn locate(agent: &ureq::Agent, url: &str, running: &str) -> Result<String> {
-    let mut response = agent
+    let mut request = agent
         .get(url)
         .header("Accept", "application/octet-stream")
         .header("X-GitHub-Api-Version", API_VERSION)
-        .header("User-Agent", format!("Skyward/{running}"))
+        .header("User-Agent", format!("Skyward/{running}"));
+    if let Some(authorized) = authorization(TOKEN) {
+        request = request.header("Authorization", authorized);
+    }
+    let mut response = request
         .config()
         .max_redirects(0)
         .build()
@@ -211,6 +233,24 @@ mod tests {
         assert_eq!(locate(&agent, &url, "0.1.2").unwrap_err().to_string(), "GitHub answered 403 Forbidden: API rate limit exceeded for 203.0.113.7");
         let (url, _) = server("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nPK".into());
         assert!(locate(&agent, &url, "0.1.2").is_err(), "the file itself, with no address to download it from again");
+    }
+
+    #[test]
+    fn a_token_authorizes_a_request_only_when_there_is_one() {
+        let token = "ghp_0123456789abcdef";
+        assert_eq!(authorization(Some(token)), Some(format!("Bearer {token}")));
+        assert_eq!(authorization(None), None, "no token, no authorization");
+        assert_eq!(authorization(Some("")), None, "an empty token is none");
+    }
+
+    #[test]
+    fn a_build_with_no_token_asks_without_authorization() {
+        let agent = crate::http::agent(Default::default());
+        let sent_on = "HTTP/1.1 302 Found\r\nLocation: https://release-assets.githubusercontent.com/a?sig=1\r\nContent-Length: 0\r\n\r\n";
+        let (url, held) = server(sent_on.into());
+        assert_eq!(locate(&agent, &url, "0.1.2").unwrap(), "https://release-assets.githubusercontent.com/a?sig=1");
+        let request = held.join().unwrap().to_lowercase();
+        assert!(!request.contains("authorization"), "a build with no token sends no authorization header: {request}");
     }
 
     #[test]

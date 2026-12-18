@@ -567,6 +567,7 @@ failed = "Falha ao salvar a captura de tela: {why}"
 not_kept = "As capturas de tela guardadas não foram para a galeria: {why}"
 
 [confirm]
+remove_module = 'Deslize para remover o módulo'
 install = "Deslize para instalar"
 repair = "Deslize para reparar"
 change = "Deslize para mudar"
@@ -587,6 +588,10 @@ merge = "Deslize para mesclar"
 fix = "Deslize para corrigir"
 switch_and_reboot = "Deslize para trocar e reiniciar"
 remove = "Deslize para remover"
+sukisu_install = "Deslize para instalar o SukiSU"
+sukisu_uninstall = "Deslize para remover o SukiSU"
+magisk_install = "Deslize para instalar o Magisk"
+magisk_install_alpha = "Deslize para instalar o Magisk (alpha)"
 
 [page]
 home = "Início"
@@ -1586,6 +1591,7 @@ usb_drive_format = "Use um drive USB formatado em FAT32 ou exFAT. {why}"
 # modules it manages.
 
 [magisk]
+removing = 'Será removido na próxima inicialização do sistema'
 build = "Versão"
 installed = "Instalado"
 none = "Nenhum Magisk em /data/adb"
@@ -1602,6 +1608,8 @@ one_click_alpha = "Instalação com um clique (alpha)"
 new_version = "Magisk {version} mais recente disponível"
 
 
+not_installed = "Não instalado"
+sukisu_first = "Desinstale o SukiSU antes de instalar o Magisk"
 [sukisu]
 status = "Status"
 none = "O recovery não traz a imagem do SukiSU"
@@ -1611,8 +1619,11 @@ running = "Este aparelho usa"
 matching = "Verificação do kernel"
 kernel_ok = "confere"
 kernel_mismatch = "não confere"
-install = "Instalar o SukiSU"
-uninstall = "Remover o SukiSU"
+installed = "SukiSU"
+installed_yes = "instalado"
+installed_no = "não instalado"
+installed_unknown = "não é possível saber"
 refuse_note = "O kernel deste aparelho não é aquele para o qual a imagem foi feita. A gravação é recusada: a imagem traz um init_boot de outro kernel, e o aparelho pode não voltar a ligar."
 check = "Procurar atualizações"
 new_version = "Há uma versão mais nova do SukiSU {version}; recrie o init boot corrigido para usá-la"
+magisk_first = "Desinstale o Magisk antes de instalar o SukiSU"

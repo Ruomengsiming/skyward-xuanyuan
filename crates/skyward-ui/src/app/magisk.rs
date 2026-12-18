@@ -20,6 +20,14 @@ pub struct MagiskInfo {
     pub modules: Vec<MagiskModule>,
     /// Why the build could not be read, when it could not.
     pub error: Option<String>,
+    /// The build the recovery carries to patch with, stable: what the page
+    /// offers to install without asking the channel. `None` when the
+    /// recovery carries no such tools.
+    pub bundled_stable: Option<(String, i64)>,
+    /// The build the recovery carries to patch with, alpha: what the page
+    /// offers to install without asking the channel. `None` when the
+    /// recovery carries no such tools.
+    pub bundled_alpha: Option<(String, i64)>,
 }
 
 impl MagiskInfo {
@@ -58,15 +66,32 @@ pub struct MagiskNewest {
     pub newer: bool,
 }
 
+/// What the recovery read of Magisk under /data/adb and of each build it
+/// carries to patch with: the build installed, its modules, and the build
+/// the recovery carries for the stable and alpha channels.
+pub type MagiskRead = (String, i64, Vec<MagiskModule>, Option<(String, i64)>, Option<(String, i64)>);
+
 impl App {
     /// What the recovery read of Magisk under /data/adb. A phone with no
     /// Magisk yet is not an error: the page offers to install one.
-    pub fn magisk_read(&mut self, info: Result<(String, i64, Vec<MagiskModule>), String>) {
+    pub fn magisk_read(&mut self, info: Result<MagiskRead, String>) {
         self.state.magisk = Some(match info {
-            Ok((version, version_code, modules)) => Ok(MagiskInfo { version, version_code, modules, error: None }),
-            Err(why) if why.contains("no Magisk") || why.contains("util_functions") || why.contains("/data/adb") => {
-                Ok(MagiskInfo { version: String::new(), version_code: 0, modules: Vec::new(), error: None })
-            }
+            Ok((version, version_code, modules, bundled_stable, bundled_alpha)) => Ok(MagiskInfo {
+                version,
+                version_code,
+                modules,
+                error: None,
+                bundled_stable,
+                bundled_alpha,
+            }),
+            Err(why) if why.contains("no Magisk") || why.contains("util_functions") || why.contains("/data/adb") => Ok(MagiskInfo {
+                version: String::new(),
+                version_code: 0,
+                modules: Vec::new(),
+                error: None,
+                bundled_stable: None,
+                bundled_alpha: None,
+            }),
             Err(why) => Err(why),
         });
         if self.screen() == Screen::Magisk {
@@ -119,7 +144,7 @@ mod tests {
     fn the_magisk_page_reads_and_checks_when_online() {
         let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Magisk, &f, &i);
-        app.magisk_read(Ok(("0972f67d-alpha".into(), 31100, vec![])));
+        app.magisk_read(Ok(("0972f67d-alpha".into(), 31100, vec![], None, None)));
         assert!(app.state.magisk.as_ref().unwrap().is_ok());
         // Checking asks the channel only once an answer is wanted.
         let fx = tap(&mut app, &f, &i, Action::CheckMagisk);
@@ -138,7 +163,7 @@ mod tests {
             version: "1.0".into(),
             description: String::new(),
             enabled: true,
-        }])));
+        }], None, None)));
         assert_eq!(
             tap(&mut app, &f, &i, Action::MagiskEnabled { index: 0, enabled: false }),
             vec![Effect::MagiskEnabled { id: "demo".into(), enabled: false }]
@@ -146,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn a_module_row_s_remove_button_asks_magisk_to_take_it_away() {
+    fn a_module_row_s_remove_mark_folds_its_submenu_out_and_a_swipe_takes_it_away() {
         let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Magisk, &f, &i);
         app.magisk_read(Ok(("28.1".into(), 28100, vec![MagiskModule {
@@ -155,7 +180,117 @@ mod tests {
             version: "1.0".into(),
             description: String::new(),
             enabled: true,
-        }])));
-        assert_eq!(tap(&mut app, &f, &i, Action::MagiskRemove(0)), vec![Effect::MagiskRemove("demo".into())]);
+        }], None, None)));
+        // A touch on the mark only folds the row's remove submenu out; the
+        // swipe of the track inside it is what asks Magisk to take the
+        // module away.
+        assert_eq!(tap(&mut app, &f, &i, Action::MagiskRemove(0)), vec![]);
+        assert_eq!(swipe(&mut app, &f, &i, Confirm::RemoveMagiskModule(0)), vec![Effect::MagiskRemove("demo".into())]);
+    }
+
+    #[test]
+    fn a_module_row_s_remove_submenu_folds_out_away_and_back_again() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::Magisk, &f, &i);
+        app.magisk_read(Ok((
+            "28.1".into(),
+            28100,
+            vec![MagiskModule { id: "demo".into(), name: "Demo".into(), version: "1.0".into(), description: String::new(), enabled: true }],
+            None,
+            None,
+        )));
+        // The remove submenu is folded away until the row's mark is touched,
+        // and touching it again folds it away.
+        let submenu = |a: &mut App| a.frame(&f, &i).hits.iter().any(|h| h.action == Action::Confirm(Confirm::RemoveMagiskModule(0)));
+        assert!(!submenu(&mut app), "folded away until the mark is touched");
+        tap(&mut app, &f, &i, Action::MagiskRemove(0));
+        assert!(submenu(&mut app), "the track is there once the submenu is out");
+        tap(&mut app, &f, &i, Action::MagiskRemove(0));
+        assert!(!submenu(&mut app), "and touching the mark again folds it away");
+    }
+
+    #[test]
+    fn installing_magisk_waits_for_a_swipe_to_confirm() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::Magisk, &f, &i);
+        app.magisk_read(Ok((
+            String::new(),
+            0,
+            vec![],
+            Some(("30.7".into(), 30700)),
+            Some(("0972f67d-alpha".into(), 31100)),
+        )));
+        // A one-click row folds its submenu out; only then is its track
+        // there to swipe, and a slid knob sends the effect for the channel
+        // the row names.
+        tap(&mut app, &f, &i, Action::MagiskSubmenu(MagiskChannel::Stable));
+        assert_eq!(swipe(&mut app, &f, &i, Confirm::MagiskInstall), vec![Effect::InstallMagisk(MagiskChannel::Stable)]);
+        tap(&mut app, &f, &i, Action::MagiskSubmenu(MagiskChannel::Alpha));
+        assert_eq!(swipe(&mut app, &f, &i, Confirm::MagiskInstallAlpha), vec![Effect::InstallMagisk(MagiskChannel::Alpha)]);
+    }
+
+    #[test]
+    fn a_one_click_row_folds_its_submenu_out_and_back() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::Magisk, &f, &i);
+        app.magisk_read(Ok((
+            String::new(),
+            0,
+            vec![],
+            Some(("30.7".into(), 30700)),
+            Some(("0972f67d-alpha".into(), 31100)),
+        )));
+        // Tapping a one-click row opens its submenu, and tapping it again
+        // folds it away; opening the other row moves the fold.
+        tap(&mut app, &f, &i, Action::MagiskSubmenu(MagiskChannel::Stable));
+        assert_eq!(app.state.magisk_expand, Some(MagiskChannel::Stable));
+        tap(&mut app, &f, &i, Action::MagiskSubmenu(MagiskChannel::Alpha));
+        assert_eq!(app.state.magisk_expand, Some(MagiskChannel::Alpha));
+        tap(&mut app, &f, &i, Action::MagiskSubmenu(MagiskChannel::Alpha));
+        assert_eq!(app.state.magisk_expand, None);
+    }
+
+    #[test]
+    fn installing_magisk_is_refused_while_sukisu_is_in() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::Magisk, &f, &i);
+        app.magisk_read(Ok((
+            String::new(),
+            0,
+            vec![],
+            Some(("30.7".into(), 30700)),
+            Some(("0972f67d-alpha".into(), 31100)),
+        )));
+        // SukiSU already gives the phone its root, so the one-click track
+        // is greyed away: the page holds no swipe for the channel, and the
+        // refusal the page shows for it still holds underneath.
+        app.sukisu_read(Ok(SukiSUInfo {
+            patched: true,
+            stock: true,
+            expected_kernel: "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k".into(),
+            kernel: "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k".into(),
+            installed: SukiSUInstall::Yes,
+            modules: vec![],
+        }));
+        tap(&mut app, &f, &i, Action::MagiskSubmenu(MagiskChannel::Stable));
+        let hits: Vec<Action> = app.frame(&f, &i).hits.iter().map(|h| h.action).collect();
+        assert!(!hits.contains(&Action::Confirm(Confirm::MagiskInstall)), "no swipe for Magisk while SukiSU is in");
+        assert_eq!(app.confirmed(Confirm::MagiskInstall, 0), vec![], "refused while SukiSU is in");
+    }
+
+    #[test]
+    fn the_build_the_recovery_carries_is_kept_for_the_page() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::Magisk, &f, &i);
+        app.magisk_read(Ok((
+            "28.1".into(),
+            28100,
+            vec![],
+            Some(("30.7".into(), 30700)),
+            Some(("0972f67d-alpha".into(), 31100)),
+        )));
+        let info = app.state.magisk.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(info.bundled_stable, Some(("30.7".into(), 30700)));
+        assert_eq!(info.bundled_alpha, Some(("0972f67d-alpha".into(), 31100)));
     }
 }

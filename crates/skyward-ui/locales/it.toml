@@ -567,6 +567,7 @@ failed = "Impossibile salvare lo screenshot: {why}"
 not_kept = "Impossibile spostare nella galleria gli screenshot conservati: {why}"
 
 [confirm]
+remove_module = 'Scorri per rimuovere il modulo'
 install = "Scorri per installare"
 repair = "Scorri per riparare"
 change = "Scorri per cambiare"
@@ -587,6 +588,10 @@ merge = "Scorri per unire"
 fix = "Scorri per correggere"
 switch_and_reboot = "Scorri per cambiare e riavviare"
 remove = "Scorri per rimuovere"
+sukisu_install = "Scorri per installare SukiSU"
+sukisu_uninstall = "Scorri per rimuovere SukiSU"
+magisk_install = "Scorri per installare Magisk"
+magisk_install_alpha = "Scorri per installare Magisk (alpha)"
 
 [page]
 home = "Home"
@@ -1586,6 +1591,7 @@ usb_drive_format = "Usa un'unità USB formattata in FAT32 o exFAT. {why}"
 # modules it manages.
 
 [magisk]
+removing = 'Verrà rimosso al prossimo avvio del sistema'
 build = "Versione"
 installed = "Installato"
 none = "Nessun Magisk in /data/adb"
@@ -1602,6 +1608,8 @@ one_click_alpha = "Installazione con un tocco (alpha)"
 new_version = "È disponibile Magisk {version} più recente"
 
 
+not_installed = "Non installato"
+sukisu_first = "Disinstalla SukiSU prima di installare Magisk"
 [sukisu]
 status = "Stato"
 none = "Il recovery non contiene l'immagine SukiSU"
@@ -1611,8 +1619,11 @@ running = "Questo telefono usa"
 matching = "Controllo del kernel"
 kernel_ok = "corrisponde"
 kernel_mismatch = "non corrisponde"
-install = "Installa SukiSU"
-uninstall = "Rimuovi SukiSU"
+installed = "SukiSU"
+installed_yes = "installato"
+installed_no = "non installato"
+installed_unknown = "non si può sapere"
 refuse_note = "Il kernel di questo telefono non è quello per cui è stata creata l'immagine. La scrittura è rifiutata: l'immagine contiene un init_boot per un altro kernel e il telefono potrebbe non riaccendersi."
 check = "Cerca aggiornamenti"
 new_version = "È disponibile una SukiSU più recente {version}; riprendi l'init boot corretto per usarla"
+magisk_first = "Disinstalla Magisk prima di installare SukiSU"

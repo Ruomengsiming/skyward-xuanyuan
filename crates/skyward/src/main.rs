@@ -831,7 +831,7 @@ fn sukisu_cmd(install: bool, uninstall: bool) -> Result<()> {
         println!("{note}");
         return Ok(());
     }
-    let state = sukisu::state()?;
+    let state = sukisu::state(slot)?;
     let kernel = if state.kernel_matches() {
         format!("matches ({})", state.kernel)
     } else {

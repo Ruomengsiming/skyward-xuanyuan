@@ -69,13 +69,20 @@ fn nums(version: &str) -> Vec<u64> {
 }
 
 /// Ask SukiSU-Nova's latest release, as newer than the build of version
-/// `running` the recovery's image was baked with.
+/// `running` the recovery's image was baked with. A build made with
+/// `SKYWARD_GITHUB_TOKEN` set asks authorized, as the recovery's own
+/// update check does, so it is not turned away for asking too much from
+/// one address.
 pub fn ask(agent: &ureq::Agent, running: &str) -> Result<Newest> {
-    let mut response = agent
+    let mut request = agent
         .get(RELEASES)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", API_VERSION)
-        .header("User-Agent", format!("Skyward/{running}"))
+        .header("User-Agent", format!("Skyward/{running}"));
+    if let Some(authorized) = crate::github::authorization(crate::github::TOKEN) {
+        request = request.header("Authorization", authorized);
+    }
+    let mut response = request
         .call()
         .with_context(|| format!("ask {RELEASES}"))?;
     let status = response.status();

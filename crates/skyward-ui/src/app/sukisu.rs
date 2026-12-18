@@ -5,6 +5,18 @@
 
 use super::*;
 
+/// Whether SukiSU is in the init boot the system starts from, as the
+/// recovery reads the slot against the images it carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SukiSUInstall {
+    /// The slot's init boot is the patched image: SukiSU is in.
+    Yes,
+    /// It is the stock image: SukiSU is not in.
+    No,
+    /// It is neither of the two, or the recovery cannot tell.
+    Unknown,
+}
+
 /// What the recovery carries of SukiSU, as the page shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SukiSUInfo {
@@ -16,6 +28,11 @@ pub struct SukiSUInfo {
     pub expected_kernel: String,
     /// The kernel the phone runs, as the recovery reads it.
     pub kernel: String,
+    /// Whether SukiSU is in the system slot's init boot.
+    pub installed: SukiSUInstall,
+    /// Magisk's modules under /data/adb, as the SukiSU page shows them
+    /// too: the two pages share the module directory.
+    pub modules: Vec<MagiskModule>,
 }
 
 impl SukiSUInfo {
@@ -107,6 +124,8 @@ mod tests {
             stock: true,
             expected_kernel: "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k".into(),
             kernel: "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k".into(),
+            installed: SukiSUInstall::No,
+            modules: Vec::new(),
         }));
         assert!(app.state.sukisu.as_ref().unwrap().is_ok());
         // Checking asks the releases only once an answer is wanted.
@@ -123,6 +142,8 @@ mod tests {
             stock: true,
             expected_kernel: "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k".into(),
             kernel: "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k".into(),
+            installed: SukiSUInstall::Yes,
+            modules: Vec::new(),
         };
         assert!(s.kernel_matches());
         assert!(s.usable());
@@ -135,8 +156,77 @@ mod tests {
             stock: true,
             expected_kernel: "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k".into(),
             kernel: "6.6.127-4k-g46a034eca005-dirty".into(),
+            installed: SukiSUInstall::Unknown,
+            modules: Vec::new(),
         };
         assert!(!s.kernel_matches());
         assert!(s.usable());
+    }
+
+    #[test]
+    fn installing_and_removing_wait_for_a_swipe_to_confirm() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::SukiSU, &f, &i);
+        app.sukisu_read(Ok(SukiSUInfo {
+            patched: true,
+            stock: true,
+            expected_kernel: "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k".into(),
+            kernel: "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k".into(),
+            installed: SukiSUInstall::No,
+            modules: Vec::new(),
+        }));
+        // Neither writes the init boot until a swipe confirms it: the
+        // page offers the tracks, and a slid knob sends the effect.
+        assert_eq!(swipe(&mut app, &f, &i, Confirm::SukiSUInstall), vec![Effect::InstallSukiSU]);
+        assert_eq!(swipe(&mut app, &f, &i, Confirm::SukiSUUninstall), vec![Effect::UninstallSukiSU]);
+    }
+
+    #[test]
+    fn the_page_turns_a_module_off_by_the_list_it_read() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::SukiSU, &f, &i);
+        app.sukisu_read(Ok(SukiSUInfo {
+            patched: true,
+            stock: true,
+            expected_kernel: "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k".into(),
+            kernel: "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k".into(),
+            installed: SukiSUInstall::Yes,
+            modules: vec![MagiskModule {
+                id: "demo".into(),
+                name: "Demo".into(),
+                version: "1.0".into(),
+                description: String::new(),
+                enabled: true,
+            }],
+        }));
+        // The page acts on the module list it read with it, so the same
+        // switch here and on the Magisk page names the module by id.
+        assert_eq!(
+            tap(&mut app, &f, &i, Action::SukiSUModuleEnabled { index: 0, enabled: false }),
+            vec![Effect::MagiskEnabled { id: "demo".into(), enabled: false }]
+        );
+        assert_eq!(tap(&mut app, &f, &i, Action::SukiSUModuleRemove(0)), vec![]);
+        assert_eq!(swipe(&mut app, &f, &i, Confirm::RemoveSukiSUModule(0)), vec![Effect::MagiskRemove("demo".into())]);
+    }
+
+    #[test]
+    fn installing_sukisu_is_refused_while_magisk_is_in() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::SukiSU, &f, &i);
+        app.sukisu_read(Ok(SukiSUInfo {
+            patched: true,
+            stock: true,
+            expected_kernel: "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k".into(),
+            kernel: "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k".into(),
+            installed: SukiSUInstall::No,
+            modules: vec![],
+        }));
+        // Magisk already gives the phone its root: the SukiSU track is
+        // greyed away, so the page holds no swipe for it, and the refusal
+        // the page shows still holds underneath.
+        app.magisk_read(Ok(("28.1".into(), 28100, vec![], None, None)));
+        let hits: Vec<Action> = app.frame(&f, &i).hits.iter().map(|h| h.action).collect();
+        assert!(!hits.contains(&Action::Confirm(Confirm::SukiSUInstall)), "no swipe for SukiSU while Magisk is in");
+        assert_eq!(app.confirmed(Confirm::SukiSUInstall, 0), vec![], "refused while Magisk is in");
     }
 }

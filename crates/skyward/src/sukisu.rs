@@ -39,6 +39,18 @@ pub fn init_boot(slot: &str) -> PathBuf {
     Path::new("/dev/block/by-name").join(format!("init_boot{slot}"))
 }
 
+/// Whether the init boot the system starts from is the SukiSU one, as the
+/// recovery reads the slot against the images it carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Installed {
+    /// The slot's init boot is the patched image: SukiSU is in.
+    Yes,
+    /// It is the stock image: SukiSU is not in.
+    No,
+    /// It is neither of the two, or the recovery cannot tell.
+    Unknown,
+}
+
 /// What the recovery carries of SukiSU, and what it expects of the phone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
@@ -50,6 +62,8 @@ pub struct State {
     pub expected_kernel: String,
     /// The kernel the phone runs, read now.
     pub kernel: String,
+    /// Whether SukiSU is in the system slot's init boot.
+    pub installed: Installed,
 }
 
 impl State {
@@ -60,17 +74,40 @@ impl State {
 
 }
 
-/// What the recovery carries of SukiSU, read now, and the kernel the phone
-/// runs as read from it. A phone the recovery is not made for is not an
-/// error: the page shows why it would refuse.
-pub fn state() -> Result<State> {
+/// Which of the two images the recovery carries `current` is: `Yes` for
+/// the patched one, `No` for the stock one, `Unknown` for anything else or
+/// when neither image is given.
+fn classify(current: &[u8], patched: Option<&[u8]>, stock: Option<&[u8]>) -> Installed {
+    if patched.is_some_and(|p| p == current) {
+        Installed::Yes
+    } else if stock.is_some_and(|s| s == current) {
+        Installed::No
+    } else {
+        Installed::Unknown
+    }
+}
+
+/// What the recovery carries of SukiSU, read now, the kernel the phone
+/// runs as read from it, and whether the system slot's init boot is the
+/// patched image. A phone the recovery is not made for is not an error:
+/// the page shows why it would refuse.
+pub fn state(slot: &str) -> Result<State> {
     let tools = Path::new(TOOLS);
     let kernel = skyward_info::kernel_release().context("read the phone's kernel release")?;
+    let patched = tools.join(PATCHED).is_file();
+    let stock = tools.join(STOCK).is_file();
+    let patched_image = patched.then(|| fs::read(tools.join(PATCHED)).ok()).flatten();
+    let stock_image = stock.then(|| fs::read(tools.join(STOCK)).ok()).flatten();
+    let installed = match fs::read(init_boot(slot)) {
+        Ok(current) => classify(&current, patched_image.as_deref(), stock_image.as_deref()),
+        Err(_) => Installed::Unknown,
+    };
     Ok(State {
-        patched: tools.join(PATCHED).is_file(),
-        stock: tools.join(STOCK).is_file(),
+        patched,
+        stock,
         expected_kernel: EXPECTED_KERNEL.to_string(),
         kernel,
+        installed,
     })
 }
 
@@ -140,6 +177,7 @@ mod tests {
             stock: true,
             expected_kernel: "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k".into(),
             kernel: "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k".into(),
+            installed: Installed::Yes,
         };
         assert!(s.kernel_matches());
     }
@@ -151,6 +189,7 @@ mod tests {
             stock: true,
             expected_kernel: "6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k".into(),
             kernel: "6.6.127-4k-g46a034eca005-dirty".into(),
+            installed: Installed::No,
         };
         assert!(!s.kernel_matches());
     }
@@ -159,5 +198,16 @@ mod tests {
     fn the_init_boot_is_named_after_the_slot() {
         assert_eq!(init_boot("_a"), PathBuf::from("/dev/block/by-name/init_boot_a"));
         assert_eq!(init_boot("_b"), PathBuf::from("/dev/block/by-name/init_boot_b"));
+    }
+
+    #[test]
+    fn the_slot_is_the_patched_image_after_install_and_stock_after_not() {
+        let (patched, stock) = (b"patched".as_slice(), b"stock".as_slice());
+        let current = b"patched".as_slice();
+        assert_eq!(classify(current, Some(patched), Some(stock)), Installed::Yes);
+        assert_eq!(classify(b"stock".as_slice(), Some(patched), Some(stock)), Installed::No);
+        assert_eq!(classify(b"other".as_slice(), Some(patched), Some(stock)), Installed::Unknown);
+        assert_eq!(classify(b"patched".as_slice(), None, Some(stock)), Installed::Unknown);
+        assert_eq!(classify(b"stock".as_slice(), Some(patched), None), Installed::Unknown);
     }
 }

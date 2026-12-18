@@ -557,6 +557,7 @@ failed = "截圖儲存失敗：{why}"
 not_kept = "暫存的截圖未能存入相簿：{why}"
 
 [confirm]
+remove_module = '滑動移除模組'
 install = "滑動以安裝"
 repair = "滑動以修復"
 change = "滑動以更換"
@@ -577,6 +578,10 @@ merge = "滑動以合併"
 fix = "滑動以修復"
 switch_and_reboot = "滑動以切換並重新啟動"
 remove = "滑動以刪除"
+sukisu_install = "滑動以安裝 SukiSU"
+sukisu_uninstall = "滑動以移除 SukiSU"
+magisk_install = "滑動以安裝 Magisk"
+magisk_install_alpha = "滑動以安裝 Magisk（Alpha）"
 
 [page]
 home = "主頁"
@@ -1557,6 +1562,7 @@ usb_drive_format = "請使用 FAT32 或 exFAT 格式的 USB 隨身碟。{why}"
 
 
 [magisk]
+removing = '將在下次啟動系統時移除'
 build = "版本"
 installed = "已安裝"
 none = "/data/adb 下沒有 Magisk"
@@ -1573,6 +1579,8 @@ one_click_alpha = "一鍵安裝（Alpha）"
 new_version = "有更新的 Magisk {version}"
 
 
+not_installed = "未安裝"
+sukisu_first = "請先卸载 SukiSU 再安裝 Magisk"
 [sukisu]
 status = "狀態"
 none = "恢復包中沒有 SukiSU 映像"
@@ -1582,8 +1590,11 @@ running = "本機目前核心"
 matching = "核心驗證"
 kernel_ok = "相符"
 kernel_mismatch = "不相符"
-install = "安裝 SukiSU"
-uninstall = "移除 SukiSU"
+installed = "SukiSU 狀態"
+installed_yes = "已安裝"
+installed_no = "未安裝"
+installed_unknown = "無法判斷"
 refuse_note = "本機核心不是該映像所適配的核心。寫入會被拒絕：映像裡的是另一個核心的 init_boot，寫入可能導致無法開機。"
 check = "檢查更新"
 new_version = "有新版本 SukiSU {version}；需重新構建打補丁的 init boot 才能使用"
+magisk_first = "請先卸载 Magisk 再安裝 SukiSU"

@@ -147,6 +147,7 @@ impl Worker {
                 running: None,
                 sought: Sought::default(),
                 named: Vec::new(),
+                pending: false,
                 trying: None,
                 back,
                 tell,
@@ -250,6 +251,11 @@ struct Station {
     sought: Sought,
     /// The networks each scan asks for by name.
     named: Vec<Vec<u8>>,
+    /// Whether a scan asked for is still to be issued: the supplicant was
+    /// not up yet, or a scan under way answered FAIL-BUSY, and its results
+    /// come without the networks named. The scan is issued once a scan may
+    /// be.
+    pending: bool,
     /// What the network chosen is being joined with, until it is joined
     /// and the screen is told so, or it refuses the password.
     trying: Option<Saved>,
@@ -303,15 +309,23 @@ impl Station {
             Command::On => self.on(),
             Command::Off => self.off(),
             Command::Scan => {
-                if let Some(r) = &self.running {
-                    // A scan under way answers FAIL-BUSY, and its results
-                    // come all the same.
-                    match r.control.ask(&supplicant::scan_command(&self.named)) {
-                        Ok(answer) if matches!(answer.trim_end(), "OK" | "FAIL-BUSY") => {}
-                        Ok(answer) => {
-                            let _ = skyward_sys::kmsg(&format!("wpa_supplicant did not scan: {}", answer.trim_end()));
+                match &self.running {
+                    // The supplicant is not up yet: scan once it is.
+                    None => self.pending = true,
+                    Some(r) => {
+                        match r.control.ask(&supplicant::scan_command(&self.named)) {
+                            Ok(answer) if answer.trim_end() == "OK" => self.pending = false,
+                            // A scan under way does not add to the results
+                            // the one running has already found: it was not
+                            // asked for the networks named, so it does not
+                            // find a one that hides its name. Scan again
+                            // once the one under way has given its results.
+                            Ok(answer) if answer.trim_end() == "FAIL-BUSY" => self.pending = true,
+                            Ok(answer) => {
+                                let _ = skyward_sys::kmsg(&format!("wpa_supplicant did not scan: {}", answer.trim_end()));
+                            }
+                            Err(e) => self.lost(e),
                         }
-                        Err(e) => self.lost(e),
                     }
                 }
             }
@@ -420,6 +434,7 @@ impl Station {
             let _ = skyward_sys::kmsg(&format!("{e:#}"));
         }
         self.trying = None;
+        self.pending = false;
         self.state = Wlan::default();
     }
 
@@ -463,17 +478,31 @@ impl Station {
     }
 
     fn read_scan(&mut self) -> Result<()> {
-        let r = self.running.as_mut().expect("scan results come from a supplicant running");
-        let mut found = Vec::new();
-        let mut first = 0;
-        loop {
-            let page = supplicant::bss_list(&r.control.ask(&supplicant::bss_command(first))?)?;
-            let Some(last) = page.last() else { break };
-            first = last.id + 1;
-            found.extend(page);
+        let again = {
+            let r = self.running.as_mut().expect("scan results come from a supplicant running");
+            let mut found = Vec::new();
+            let mut first = 0;
+            loop {
+                let page = supplicant::bss_list(&r.control.ask(&supplicant::bss_command(first))?)?;
+                let Some(last) = page.last() else { break };
+                first = last.id + 1;
+                found.extend(page);
+            }
+            self.state.networks = wlan::networks(&found);
+            r.found = found;
+            // A scan that was not asked for the networks named does not
+            // find a one that hides its name; the scan it left pending is
+            // issued now, once it may be.
+            if self.pending && !self.named.is_empty() {
+                self.pending = false;
+                true
+            } else {
+                false
+            }
+        };
+        if again {
+            self.command(Command::Scan);
         }
-        self.state.networks = wlan::networks(&found);
-        r.found = found;
         Ok(())
     }
 
