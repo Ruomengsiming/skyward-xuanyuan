@@ -2838,7 +2838,7 @@ impl Pages<'_> {
 
     /// Magisk's build and modules under /data/adb, as the Magisk page shows
     /// them; a phone without Magisk says so rather than failing the page.
-    fn read_magisk() -> Result<(String, i64, Vec<skyward_ui::app::MagiskModule>, Option<(String, i64)>, Option<(String, i64)>), String> {
+    fn read_magisk() -> Result<skyward_ui::app::MagiskRead, String> {
         let bundled = |channel: crate::magisk::Channel| crate::magisk::bundled(channel).ok().map(|i| (i.version, i.version_code));
         let (bundled_stable, bundled_alpha) = (bundled(crate::magisk::Channel::Stable), bundled(crate::magisk::Channel::Alpha));
         let modules = crate::magisk::modules()
