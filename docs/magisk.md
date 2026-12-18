@@ -67,7 +67,8 @@ GKI 设备把 kernel 放 `boot`、ramdisk 放 `init_boot`。Magisk 的 `boot_pat
 
 ### 3.3 双通道
 
-一键安装给两个入口：**Stable**（`system/bin/magisk`）与 **Alpha**（`system/bin/magisk-alpha`）。
+「一键安装」是一个**折出子菜单**：点一下，子菜单在下方展开，内含 **Stable**（`system/bin/magisk`）、
+**Alpha**（`system/bin/magisk-alpha`）与「从存储选 zip」三项，每一项带**滑动确认**，滑到底才真正执行。
 两者都写同一个 `init_boot{slot}`，先装哪个、后用哪个由用户选。
 
 ---
@@ -76,16 +77,22 @@ GKI 设备把 kernel 放 `boot`、ramdisk 放 `init_boot`。Magisk 的 `boot_pat
 
 「高级」页新增 **Magisk** 入口（与 SukiSU 同页，见 [sukisu.md](sukisu.md)）。页面分四段：
 
-1. **状态**：未安装 / 已安装（版本）/ 读取失败（附原因）。
-2. **操作**：一键安装（Stable）、一键安装（Alpha）、从存储选 zip。
+1. **状态**：未安装 / 已安装（版本）/ 读取失败（附原因）。状态行**直接展示，不再是可点的入口**。
+2. **操作**：**一键安装**折出子菜单（Stable / Alpha / 从存储选 zip），每项带滑动确认；
+   此外「已安装」时显示当前装的通道与版本。
 3. **检查更新**：查 Magisk 官方 channel（`magisk-files` 的 `stable.json`），比版本号判断是否更新。
-4. **模块**：`/data/adb/modules` 下 Magisk 管理的模块，每行一个开关，行尾一个删除钮（− 钮标记
-   移除，由 Magisk 下次启动真正删除）。
+4. **模块**：`/data/adb/modules` 下 Magisk 管理的模块，每行一个开关，行尾一个 **⊗ 删除钮**。
+   点 ⊗ **折出子菜单**（模块名 + 「下次启动移除」+ 滑动确认），**滑动确认才标记移除**，
+   由 Magisk 下次启动真正删除；不会单击即删。
 
 两处保守处理：
 
 - **写 init_boot 是破坏性的**：页面只在实际安装时动作，不做任何静默改写。
 - **读不出 init_boot / 没装 Magisk 时只给该给的入口**，不给会误导的操作。
+
+此外，**与 SukiSU 互斥**（都作用于同一个 `init_boot`，见 [sukisu.md](sukisu.md#6-与-magisk-的关系并存二选一激活)）：
+SukiSU 已生效时，一键安装的滑钮**灰显**（`sukisu_in`），从界面上就阻止在已打补丁的 `init_boot`
+上再叠一层；即使绕过界面，`install_one_click` 也会做原厂校验并拒绝。
 
 ### 4.1 界面与运行时的分工
 
@@ -94,12 +101,14 @@ GKI 设备把 kernel 放 `boot`、ramdisk 放 `init_boot`。Magisk 的 `boot_pat
 | 动作 | Effect | 运行时做什么 |
 | --- | --- | --- |
 | 进入页面、刷新 | `ReadMagisk` | 读 `/data/adb/magisk` 的版本（`util_functions.sh` 的 `MAGISK_VER`/`MAGISK_VER_CODE`）与 `/data/adb/modules` |
-| 一键安装 | `InstallMagisk(channel)` | §3.2 的 `install_one_click`，目标 = 当前槽的 `init_boot` |
+| 一键安装（子菜单项） | `InstallMagisk(channel)` | §3.2 的 `install_one_click`，目标 = 当前槽的 `init_boot` |
 | 检查更新 | `CheckMagisk` | 查 `skyward-net` 的 stable channel，比 version code |
 | 开关模块 | `MagiskEnabled { id, enabled }` | 在 `/data/adb/modules/<id>` 下加或删 `disable` 文件 |
-| 删除模块 | `MagiskRemove(id)` | 在模块目录加 `remove` 标记，由 Magisk 下次启动真正移除 |
+| 点 ⊗ 折出删除子菜单 | `MagiskRemove(i)`（界面内 toggle，不直发 Effect） | 无：`module_removing` 置为 `Some(i)`，页面重画 |
+| 滑动确认删除 | `Confirm::RemoveMagiskModule(i)` | 发 `Effect::MagiskRemove(id)` → 在模块目录加 `remove` 标记，由 Magisk 下次启动真正移除 |
 
-模块目录名做过校验：空、含 `/`、`\` 或 `..` 一律拒绝，防止路径逃逸。
+模块目录名做过校验：空、含 `/`、`\` 或 `..` 一律拒绝，防止路径逃逸。离开页面时
+`module_removing` 复位（`nav.rs` 出栈时置 `None`），子菜单不会跨页残留。
 
 ---
 
@@ -121,6 +130,7 @@ GKI 设备把 kernel 放 `boot`、ramdisk 放 `init_boot`。Magisk 的 `boot_pat
 ## 6. 尚未实现
 
 - **在线更新 Magisk 本体**：页面能查 channel 是否有更新，但"从 channel 下载新 build 并重新打补丁
-  init_boot"尚未做。目前的更新方式是重新构建/更新 `devices/xuanyuan/magisk/` 再走一键安装。
-- **真机界面实测**：镜像构建与单元测试已通过，但尚未刷入真机验证页面行为，见
-  [verification.md](verification.md#尚未验证的部分)。
+  `init_boot`"尚未做。目前的更新方式是重新构建/更新 `devices/xuanyuan/magisk/` 再走一键安装。
+
+页面行为已在真机上验证过（见 [verification.md](verification.md#3-真机验证build-5)），
+尚未核对的是 Magisk **在系统内**接管模块的完整表现（recovery 只写标记，真正生效在下次开机）。

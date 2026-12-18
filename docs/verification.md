@@ -48,40 +48,54 @@
 
 ## 3. 镜像打包校验
 
-Magisk 双通道工具已随仓库提供（`devices/xuanyuan/{magisk,magisk-alpha}/`），但**尚未用 NDK
-构建并打包出含 Magisk 的 recovery 镜像**。待构建后按 [build.md](build.md#5-校验产物) 核对：
+已构建并**刷入真机验证**（见 §5）。核对结果：
 
-- `skyward-pack list` 能看到 `system/bin/magisk/` 与 `system/bin/magisk-alpha/` 下的 7 个文件；
-- `skyward-pack cat … system/bin/magisk/magisk | sha256sum` 与
-  `sha256sum devices/xuanyuan/magisk/magisk` 一致。
+- recovery 二进制 `target/aarch64-linux-android/release/skyward` = **11 124 216 字节**；
+- 镜像 `skyward-v0.6.2-xuanyuan-OS4.0.5.0.XOACNXM.img` = **104 857 600 字节**（正好等于 recovery
+  分区容量），sha256 `9e83191cbdef3cc9c0ee1444257a5e155e5ce699b9784b5369e0da51d07209a8`；
+- zip 镜像 104 857 788 字节，sha256 `bb75b6a0422a1d84f8b59a5c1f2ec36b7c645d76c79f5424a8e342e04027561f`；
+- `skyward-pack list` 能看到 `system/bin/magisk/`、`system/bin/magisk-alpha/` 下的工具，
+  且 `skyward-pack cat … system/bin/magisk/magisk` 与 `devices/xuanyuan/magisk/magisk` 一致。
 
 ## 4. 静态检查
 
+与 CI 的 `check` 门槛一致，三项都已通过（本机，`--locked`）：
+
 ```
-ndk cargo build --locked --workspace --target aarch64-linux-android                          → 通过（本机）
-cargo clippy --locked --workspace --all-targets -- -D warnings                          → 通过（本机）
-ndk cargo clippy --locked --workspace --all-targets --target aarch64-linux-android -- -D warnings → 通过（本机）
+cargo clippy --locked --workspace --all-targets -- -D warnings                                       → 通过
+cargo test --locked --workspace                                                                       → 通过
+cargo ndk -t arm64-v8a --platform 30 clippy --locked --workspace --all-targets -- -D warnings         → 通过
 ```
 
-`ndk` 是 [build.md](build.md#3-构建) 里定义的环境函数，给 cargo 传带连字符的
-`CC_aarch64-linux-android` 等变量。
+> 第 3 条（手机端 clippy）最初报 `clippy::type_complexity`：`read_magisk` 返回一个内联的五元组
+> （`crates/skyward/src/ui.rs`）。CI 用 `-D warnings` 会把它当错误，因此 CI 的 `check` 会挂。
+> 修复：该函数改返回 `skyward_ui::app::MagiskRead`（已有的类型别名，`crates/skyward-ui/src/app/magisk.rs`
+> 定义），不再展开元组。**这是让 CI 通过的必要改动**。
+
+## 5. 真机验证（build #5）
+
+镜像 `skyward-v0.6.2-xuanyuan-OS4.0.5.0.XOACNXM.img`（sha256 `9e83191c…`）刷入 `recovery_a` + `recovery_b`
+（`fastboot` 回报 OKAY），随后重启进 recovery。真机读取：
+
+- `/system/bin/recovery`（recovery 本体）= **11 124 216 字节**，与构建产物一致；
+- `/data/adb/modules` 下 **3 个模块**（CRecordEvolution / yukizygisk / zygisk_vector）都在，
+  `disable` 与 `remove` 标记均**无**；
+- `/data/adb/ksu` 存在、`/data/adb/magisk` **不存在**——**互斥完好**（当前 root 由 KernelSU/SukiSU 达成）。
+
+> 早期一次误报：脚本把 `adb` 的 `Permission denied` 误读成"0 模块"，实际是权限不足，模块都在。
+> 结论以设备实际输出为准。
 
 ## 尚未验证的部分
 
-1. **刷入后的界面行为**：recovery 镜像尚未刷入，Magisk 与 SukiSU 页面在真机上的表现都没有实测。
-2. **`init_boot` 真实镜像的 `boot_patch.sh` round-trip**：`install_one_click` 对真实 `init_boot_a`
-   打补丁并写回，是否与 Magisk 官方预期一致，尚未用真实镜像验证。
-3. **SukiSU 预烘焙镜像的 round-trip**：`sukisu_patched_boot.img` 写回 `init_boot_a` 后设备是否
-   如预期启动，以及「卸载写回原厂」是否干净、内核判别是否真的拒绝不匹配的刷入，均尚未用真机验证。
-4. **真机 Magisk 安装**：设备当前 root 由之前装入的 KernelSU 发行版（SukiSU）达成并持久化，
-   本分支的 Magisk 是**源码树改动**，不重做设备侧；两者切换/共存未实测。
-5. **其他固件版本**：只针对 `OS4.0.5.0.XOACNXM` 与其内核 `6.6.118` 验证过。
-6. **在线更新 Magisk 本体**：页面能查 channel 是否有更新，但下载并重新打补丁尚未实现。
-7. **与 Magisk 的强制互斥**：已实现（Magisk 侧）——`install_one_click` 前置校验当前 `init_boot`
-   必须是原厂（与 SukiSU 携带的原厂镜像逐字节比较；无原厂参照时看 `/data/adb/ksu` 标记），否则
-   拒绝；SukiSU 安装是干净替换，不拦。详见 [magisk.md](magisk.md#5-风险与回退)。
-8. **Magisk 模块「删除」入口**：已补上——模块行尾「−」钮产出 `Action::MagiskRemove(i)`
-   （行 `Trail::SwitchRemove` 在 pages.rs:600，圆钮 hit 在 :609），删除模块现在可达。
+1. **Magisk/SukiSU 的完整 round-trip**：`boot_patch.sh` 对真实 `init_boot_a` 打补丁写回、以及
+   SukiSU 预烘焙镜像写回后设备是否如预期启动，尚未用真机做「安装 → 重启 → 确认生效 → 移除 →
+   确认还原」。目前真机验证的是 recovery 页面行为与模块/互斥状态（§5），不是 `init_boot` 被改写后
+   的系统侧表现。
+2. **其他固件版本**：只针对 `OS4.0.5.0.XOACNXM` 与其内核 `6.6.118` 验证过。
+3. **在线更新 Magisk 本体**：页面能查 channel 是否有更新，但下载并重新打补丁尚未实现。
+4. **CI 产物的实跑**：`check` 门槛三项已在本机用 `--locked` 复现通过（§4），但尚未等到一次真实
+   GitHub Actions run 为 `xuanyuan` 产出 zip。**推送到 `main` 后应观察 `recovery` job 是否绿并上传
+   artifact**（`ci.md` 或本页应回填真实 run 的结果）。
 
 复现以上结论所需的命令见 [build.md](build.md#5-校验产物) 与
 [build.md](build.md#6-质量门禁)。

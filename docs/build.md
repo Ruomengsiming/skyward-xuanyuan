@@ -160,3 +160,31 @@ ndk cargo clippy --locked --workspace --all-targets \
 | `Permission denied` 执行 clang | 解压时丢了执行位，`chmod -R u+x` |
 | `Could not resolve host: index.crates.io`（WSL） | WSL 的 DNS 代理失效；在 `/etc/resolv.conf` 写 `nameserver 8.8.8.8` |
 | 文案构建报 `xx.toml lacks what en.toml has` | 新文案没同步到全部语言文件 |
+
+## 8. CI 自动产出
+
+推送到 `main` 后，GitHub Actions 会自动构建并上传本设备的 recovery 镜像，不需要本地手工构建。
+工作流在 `.github/workflows/build.yml`（`check`、`tools`、`devices`、`recovery`、`release` 等 job）
+与 `.github/actions/setup/action.yml`（统一装 Rust 1.100.0 + NDK r29 + cargo-ndk 4.1.2 + 依赖缓存）。
+
+| job | 做什么 |
+| --- | --- |
+| `check` | **门槛**：`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace`、`cargo ndk -t arm64-v8a --platform 30 clippy --locked --workspace --all-targets -- -D warnings`。任一失败则 CI 红，不产出镜像 |
+| `tools` | 用 cargo-ndk 构建 `skyward` + `system-init`(static) + `skyward-pack`，上传 tools artifact |
+| `devices` | 列出 `devices/*.toml`，为 `recovery` job 提供 matrix |
+| `recovery` | matrix 每设备：`skyward-pack stock` 从**原厂包 URL**（设备配置里）取 `stock/recovery.img`（actions/cache 缓存）→ `skyward-pack recovery --magisk-dir --magisk-alpha-dir --sukisu-dir …` 打包 → zip → 上传 artifact |
+| `release` | 仅打 `v*` tag：`gh release create` 发 zip + SHA256SUMS |
+
+与本地构建的关系：
+
+- **CI 的 `check` 就是 §6 的三项**，只是 android 侧用 `cargo ndk -t arm64-v8a --platform 30`（等价于 §3 的 `ndk` 函数）。
+- **CI 自给自足**：`stock/recovery.img` 不进仓库（gitignore），CI 用 `skyward-pack stock` 从原厂包下载；
+  构建工具（NDK/cargo-ndk）由 setup action 装。本地只需要改源码、推上去。
+- **匿名产物**：CI 的 `recovery` 打包命令**不设 `SKYWARD_GITHUB_TOKEN`**，产物里的更新检查是匿名的
+  （`skyward-net` 对匿名请求优雅降级）。**烤 token 只发生在本地**（`_andrel_token.sh`，供真机认证），
+  token 永不进入 CI 或仓库（见 [privacy.md](privacy.md)）。这一分工让 CI 产物与本地产物行为一致，
+  只是认证方式不同。
+- **只对 `xuanyuan` 出带工具的镜像**：打包命令带 `--magisk-dir` 等参数，目录不存在时打包器自动跳过，
+  所以只有提供了工具目录的机型（`xuanyuan`）会带上 Magisk/SukiSU，其余机型照旧（见 §4）。
+- **不烤 token 的镜像也能装**：token 只用于开机后的 update 检查认证；没有 token 时页面仍可一键安装，
+  只是检查更新会得到"未认证"之类的提示。

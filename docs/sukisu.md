@@ -95,7 +95,7 @@ SukiSU 预烘焙的是 `init_boot`，所以写回 `/dev/block/by-name/init_boot{
 「高级」页新增 **SukiSU** 入口。页面分四段：
 
 1. **状态**：恢复包是否携带两个镜像；未携带时说明「这个版本不携带 SukiSU 镜像，因此无法安装
-   或移除」，不给任何操作入口。
+   或移除」，不给任何操作入口。状态行**直接展示，不再是可点的入口**。
 2. **内核**：镜像适配内核 / 本机当前内核 / 校验结果（匹配或不匹配）。
 3. **操作**：**安装 SukiSU** 与 **移除 SukiSU** 两个入口。
 4. **检查更新**：`devices/xuanyuan/sukisu/version` 里的 SukiSU-Nova 版本，与 GitHub
@@ -109,6 +109,10 @@ SukiSU 预烘焙的是 `init_boot`，所以写回 `/dev/block/by-name/init_boot{
 - **未携带镜像时不显示任何操作**，只给「无法安装或移除」的说明。
 - **内核不匹配时两个入口仍在**，但操作下方追加拒绝说明（`refuse_note`）；且即使点了安装，
   运行时也会再次做精确匹配并拒绝（双保险：界面提示 + 运行时 fail-closed 校验）。
+
+5. **模块**：与 Magisk 页**共用同一套模块列表**（`/data/adb/modules`，见
+   [magisk.md](magisk.md#4-界面上能做什么) 第 4 段）：每行一个开关，行尾 **⊗ 钮折出删除子菜单**，
+   滑动确认才标记移除。SukiSU 与 Magisk 作用于同一模块目录，因此两页显示的内容一致。
 
 ### 5.1 界面与运行时的分工
 
@@ -141,8 +145,15 @@ recovery 同时携带 Magisk（Stable + Alpha）与 SukiSU 两套工具链，但
 已改过的镜像上再改，结果不确定。**Magisk 的安装已内置这道校验**：`install_one_click` 先确认
 当前 `init_boot` 是原厂，否则拒绝（见 [magisk.md](magisk.md#5-风险与回退)），所以「SukiSU → Magisk」
 必须先写回原厂（SukiSU 页「移除 SukiSU」，或刷回备份）。要换成 SukiSU 时直接装 SukiSU 即可
-（干净替换）。**注意 Magisk 只有「卸载模块」入口（模块行尾 − 钮），没有「卸载 Magisk 本体」入口**——要还原
-原厂 `init_boot`，需靠 SukiSU 页「移除 SukiSU」或刷回备份。
+（干净替换）。
+
+两道互斥防线同时生效：
+
+- **界面上**：SukiSU 已生效时，Magisk 页的一键安装滑钮**灰显**（`sukisu_in`），不给入口。
+- **运行时**：即使绕过界面，`install_one_click` 的原厂校验也会拒绝在已打补丁的 `init_boot` 上再打补丁。
+
+**注意 Magisk 只有「卸载模块」入口（模块行尾 ⊗ 钮，折出子菜单滑动确认），没有「卸载 Magisk 本体」
+入口**——要还原原厂 `init_boot`，需靠 SukiSU 页「移除 SukiSU」或刷回备份。
 
 ---
 
