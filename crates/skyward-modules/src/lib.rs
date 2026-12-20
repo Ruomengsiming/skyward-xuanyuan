@@ -163,6 +163,32 @@ pub fn insmod(path: impl AsRef<Path>, params: &str) -> Result<()> {
     }
 }
 
+/// Take the module `name` out of the kernel, so that loading it again runs
+/// whatever its own start-up does — which for a driver that looks at the
+/// modem is the only way to have it look again.
+///
+/// The kernel is told not to wait for the module to fall out of use: a module
+/// another one holds is answered `EBUSY` at once, and a wait on it would wait
+/// on nothing this side can change.
+#[cfg(target_os = "android")]
+fn delete_module(name: &std::ffi::CStr) -> std::io::Result<()> {
+    let rc = unsafe { libc::syscall(libc::SYS_delete_module, name.as_ptr(), libc::O_NONBLOCK) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+fn delete_module(_name: &std::ffi::CStr) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "modules are unloaded only on the phone"))
+}
+
+pub fn rmmod(name: &str) -> Result<()> {
+    let held = std::ffi::CString::new(name).map_err(|e| anyhow!("{name} is not a module name: {e}"))?;
+    delete_module(&held).with_context(|| format!("delete_module {name}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

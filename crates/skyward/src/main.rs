@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "android")]
 mod backup;
 #[cfg(target_os = "android")]
+mod cellular;
+#[cfg(target_os = "android")]
 mod decrypt;
 #[cfg(target_os = "android")]
 mod filework;
@@ -190,6 +192,39 @@ enum Cmd {
         #[arg(long)]
         ticks: bool,
     },
+    /// Bring the phone's modem up and dial its data call with QMI, saying
+    /// what each step did and what the modem answered, or say what the data
+    /// path the last run left looks like now.
+    #[cfg(target_os = "android")]
+    Cellular {
+        #[arg(long, default_value = "/skyward/device.toml")]
+        config: String,
+        /// Only bring the modem up: mount its firmware, start its storage,
+        /// start the subsystem, load the data path's modules, and say which
+        /// QMI services registered.
+        #[arg(long, conflicts_with_all = ["dial", "status"])]
+        probe: bool,
+        /// Bring the modem up and dial the data call to the modem's answer.
+        #[arg(long)]
+        dial: bool,
+        /// Only say what the data path looks like now: the interfaces the
+        /// kernel has under the modem's prefix, the addresses they hold, and
+        /// the routes through them. It starts nothing and changes nothing.
+        #[arg(long, conflicts_with_all = ["probe", "dial"])]
+        status: bool,
+        /// The APN to dial with, where the card's own is not to be read from
+        /// the modem.
+        #[arg(long)]
+        apn: Option<String>,
+        /// Which of the phone's cards the call is for: 1 or 2.
+        #[arg(long, default_value_t = 1)]
+        subscription: u32,
+        /// The file the card's PIN is read from, four to eight digits, where
+        /// the card wants one. A file and not an argument: a command line is
+        /// in every program's `ps` and in every shell's history.
+        #[arg(long, value_name = "PATH")]
+        pin_file: Option<PathBuf>,
+    },
     /// Save what the panel shows, as raw RGBA files cap-000.rgba onwards.
     #[cfg(target_os = "android")]
     Capture {
@@ -360,6 +395,25 @@ fn main() -> Result<()> {
         Cmd::Haptic { config, position, ticks } => {
             let haptics = DeviceConfig::load(&config)?.haptics.context("the configuration describes no vibration motor")?;
             haptics::probe(&haptics, position, ticks)
+        }
+        #[cfg(target_os = "android")]
+        Cmd::Cellular { config, probe, dial, status, apn, subscription, pin_file } => {
+            let device = DeviceConfig::load(&config)?;
+            let modem = device.modem.as_ref().context("the configuration describes no modem")?;
+            // The link whose carrier decides who holds the resolver: while a
+            // Wi-Fi link is up it owns it, and a call does not take it away.
+            let wifi = device.wlan.as_ref().map(|wlan| wlan.interface.as_str());
+            if status {
+                cellular::status(modem)
+            } else if dial {
+                cellular::dial(modem, wifi, apn.as_deref(), subscription, pin_file.as_deref())
+            } else if probe {
+                cellular::probe(modem)
+            } else {
+                Err(anyhow!(
+                    "say --probe to bring the modem up, --dial to bring it up and dial, or --status to say what the data path holds"
+                ))
+            }
         }
         #[cfg(target_os = "android")]
         Cmd::Capture { out, count, interval, card } => {

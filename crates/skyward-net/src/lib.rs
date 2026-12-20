@@ -6,8 +6,10 @@ pub mod http;
 #[cfg(target_os = "android")]
 pub mod iface;
 pub mod magisk;
+pub mod qmi;
 pub mod reach;
 pub mod release;
+pub mod rmnet;
 pub mod saved;
 pub mod sntp;
 pub mod sukisu;

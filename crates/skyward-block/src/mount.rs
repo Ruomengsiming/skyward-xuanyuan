@@ -4,8 +4,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 /// Filesystems Android puts on logical and metadata partitions, in the order
-/// a device's fstab lists alternatives for one mount point.
-pub const FILESYSTEMS: [&str; 3] = ["erofs", "ext4", "f2fs"];
+/// a device's fstab lists alternatives for one mount point. FAT comes last
+/// because a phone's own tables never name it for a partition they mount:
+/// the ones it is on, as a modem's firmware partition is, are the ones a
+/// recovery reads that the system leaves alone.
+pub const FILESYSTEMS: [&str; 4] = ["erofs", "ext4", "f2fs", "vfat"];
 
 /// The words of a phone's mount options that the kernel takes as flags,
 /// as the phone's own fs_mgr reads them, with the kernel's bits for them
@@ -160,6 +163,17 @@ mod sys {
         std::io::Error::last_os_error()
     }
 
+    /// The options one of [`FILESYSTEMS`] needs said where the kernel will
+    /// not take it bare: FAT records no owner and no permissions, so its
+    /// files are given the ones a recovery runs as, and nothing past reading
+    /// them. The mount is read-only whatever is said here.
+    fn own_options(filesystem: &str) -> Option<&'static str> {
+        match filesystem {
+            "vfat" => Some("uid=0,gid=0,umask=022"),
+            _ => None,
+        }
+    }
+
     /// Mount `device` read-only at `target` with the first of [`FILESYSTEMS`]
     /// the kernel accepts, and return its name. Only the kernel's answers for
     /// "not this filesystem" move on to the next one.
@@ -168,7 +182,9 @@ mod sys {
         let mut refused = Vec::new();
         for fs in FILESYSTEMS {
             let ty = CString::new(fs).expect("filesystem names hold no NUL");
-            if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), ty.as_ptr(), libc::MS_RDONLY, null()) } == 0 {
+            let own = own_options(fs).map(|own| CString::new(own).expect("mount options hold no NUL"));
+            let data = own.as_ref().map_or(null(), |own| own.as_ptr().cast());
+            if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), ty.as_ptr(), libc::MS_RDONLY, data) } == 0 {
                 return Ok(fs);
             }
             let e = os_error();

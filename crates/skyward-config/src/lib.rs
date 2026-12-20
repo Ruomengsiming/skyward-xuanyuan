@@ -87,6 +87,10 @@ pub struct DeviceConfig {
     /// The phone's WLAN, on phones whose driver the recovery brings up.
     #[serde(default)]
     pub wlan: Option<Wlan>,
+    /// The phone's modem, on phones whose firmware the recovery has to mount
+    /// and whose storage it has to serve itself.
+    #[serde(default)]
+    pub modem: Option<Modem>,
     /// Where the phone maker answers which system is the newest, on phones
     /// whose server the recovery knows.
     #[serde(default)]
@@ -178,6 +182,44 @@ pub struct Firmware {
     /// still ends bringing the WLAN up.
     #[serde(default)]
     pub optional: bool,
+}
+
+/// The phone's modem, which a recovery starts itself: the bootloader loads
+/// its firmware from a partition the recovery does not mount, and the
+/// programs its storage reaches for are ones the phone's own init runs.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Modem {
+    /// The subsystem's name under `/sys/class/remoteproc/<instance>/name`,
+    /// such as `4080000.remoteproc-mss`, or the last part of it, such as
+    /// `remoteproc-mss`, which is found by the one subsystem whose name ends
+    /// in it. The kernel numbers those instances and the number changes from
+    /// one boot to the next, so the instance is found by this name and never
+    /// by the folder it happens to have.
+    pub remoteproc: String,
+    /// The partition holding the firmware images, without the slot it is of.
+    pub firmware_partition: String,
+    /// Where the images are in that partition, as a path from its top: the
+    /// folder the modem's driver asks the firmware loader for them in.
+    pub firmware_path: String,
+    /// Where that partition is mounted while the modem starts, which is also
+    /// what the firmware loader is pointed at.
+    pub firmware_mount: String,
+    /// The program that serves the modem's RAM storage: without it the modem
+    /// starts, and the phone resets whole a few seconds later.
+    pub storage: String,
+    /// The program that serves the modem its firmware files the same way,
+    /// and is needed for the same reason.
+    pub tftp: String,
+    /// Directories searched for the libraries those two programs need,
+    /// before the recovery's own: the phone's vendor programs are linked
+    /// against the vendor partition's.
+    #[serde(default)]
+    pub libraries: Vec<String>,
+    /// The kernel modules the data path needs, by name without `.ko`, in the
+    /// order they are loaded.
+    pub modules: Vec<String>,
+    /// The prefix of the network interfaces the modem's data path makes.
+    pub interface_prefix: String,
 }
 
 /// The phone maker's update server, which the stock updater asks about the
@@ -647,6 +689,33 @@ impl DeviceConfig {
                 }
             }
         }
+        if let Some(modem) = &cfg.modem {
+            let name = &modem.remoteproc;
+            ensure!(!name.is_empty() && !name.contains('/'), "[modem] remoteproc: {name} is not a subsystem's name");
+            let partition = &modem.firmware_partition;
+            ensure!(!partition.is_empty() && !partition.contains('/'), "[modem] firmware_partition: {partition} is not a partition's name");
+            let inside = Path::new(&modem.firmware_path);
+            ensure!(
+                !modem.firmware_path.is_empty() && inside.components().all(|c| matches!(c, std::path::Component::Normal(_))),
+                "[modem] firmware_path: {} is not a path from the top of {partition}",
+                modem.firmware_path
+            );
+            ensure!(from_the_top(Path::new(&modem.firmware_mount)), "[modem] firmware_mount: {} is not an absolute path", modem.firmware_mount);
+            for program in [&modem.storage, &modem.tftp] {
+                ensure!(from_the_top(Path::new(program)), "[modem] {program} is not an absolute path");
+            }
+            for library in &modem.libraries {
+                ensure!(from_the_top(Path::new(library)), "[modem] libraries: {library} is not an absolute path");
+            }
+            for module in &modem.modules {
+                ensure!(
+                    !module.is_empty() && !module.contains('/') && !module.ends_with(".ko"),
+                    "[modem] modules: {module} is not a module's name without its .ko"
+                );
+            }
+            let prefix = &modem.interface_prefix;
+            ensure!(!prefix.is_empty() && !prefix.contains('/'), "[modem] interface_prefix: {prefix} is not a prefix of an interface's name");
+        }
         Ok(cfg)
     }
 }
@@ -985,6 +1054,33 @@ mod tests {
         assert_eq!(wlan.service, "android.hardware.wifi.supplicant.ISupplicant/default");
         assert_eq!(wlan.probe, "http://connect.rom.miui.com/generate_204");
         assert_eq!(cfg.update.expect("its update server is known").server, "https://update.miui.com/updates/miotaV3.php");
+    }
+
+    #[test]
+    fn xuanyuan_brings_its_modem_up_from_a_partition_of_its_own() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/xuanyuan.toml")).unwrap();
+        let modem = cfg.modem.expect("the 15 Ultra's modem is described");
+        assert_eq!(modem.remoteproc, "4080000.remoteproc-mss", "the instance is found by its name: the kernel renumbers them every boot");
+        assert_eq!((modem.firmware_partition.as_str(), modem.firmware_path.as_str()), ("modemfirmware_a", "image"));
+        assert_eq!(modem.firmware_mount, "/vendor/modem_firmware");
+        assert_eq!((modem.storage.as_str(), modem.tftp.as_str()), ("/vendor/bin/rmt_storage", "/vendor/bin/tftp_server"));
+        assert_eq!(modem.interface_prefix, "rmnet_");
+        assert_eq!(modem.modules.first().map(String::as_str), Some("rmnet_core"), "the modules that ride on it come after");
+    }
+
+    #[test]
+    fn a_modem_names_its_subsystem_and_its_partition_plainly() {
+        const BASE: &str = "[device]\ncodename = \"x\"\n[modem]\nremoteproc = \"remoteproc-mss\"\nfirmware_partition = \"modemfirmware_a\"\n\
+firmware_path = \"image\"\nfirmware_mount = \"/vendor/modem_firmware\"\nstorage = \"/vendor/bin/rmt_storage\"\n\
+tftp = \"/vendor/bin/tftp_server\"\nmodules = [\"rmnet_core\"]\ninterface_prefix = \"rmnet_\"\n";
+        assert!(DeviceConfig::parse(BASE).is_ok());
+        let edited = |line: &str, with: &str| DeviceConfig::parse(&BASE.replace(line, with));
+        assert!(edited("firmware_partition = \"modemfirmware_a\"", "firmware_partition = \"by-name/modemfirmware_a\"").is_err());
+        assert!(edited("firmware_path = \"image\"", "firmware_path = \"/image\"").is_err());
+        assert!(edited("firmware_mount = \"/vendor/modem_firmware\"", "firmware_mount = \"vendor/modem_firmware\"").is_err());
+        assert!(edited("storage = \"/vendor/bin/rmt_storage\"", "storage = \"rmt_storage\"").is_err());
+        assert!(edited("modules = [\"rmnet_core\"]", "modules = [\"rmnet_core.ko\"]").is_err());
+        assert!(edited("interface_prefix = \"rmnet_\"", "interface_prefix = \"\"").is_err());
     }
 
     #[test]

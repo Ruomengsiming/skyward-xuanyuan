@@ -88,6 +88,43 @@ libraries = ["/system/lib64", "/vendor/lib64"]
 service = "android.hardware.wifi.supplicant.ISupplicant/default"
 probe = "http://connect.rom.miui.com/generate_204"
 
+# The modem, which the bootloader starts through the remote processor
+# framework and a recovery has to start itself. Its firmware is on a
+# partition of its own, which the recovery leaves unmounted; the node the
+# kernel gives the subsystem is numbered afresh at every boot, so the one
+# this phone's modem is on is found by the name under it. The two programs
+# that serve the modem its RAM storage are started before it, as the phone's
+# own init does: a modem started without them comes up and resets the phone
+# whole about ten seconds later. The modules are the data path's, which the
+# recovery does not load; the interfaces it makes are the rmnet ones.
+[modem]
+# The name the node holds is the address it is at, which the device tree
+# fixes, and `remoteproc-mss` alone would find it too: the name a
+# configuration gives may be the last part of it.
+remoteproc = "4080000.remoteproc-mss"
+firmware_partition = "modemfirmware_a"
+firmware_path = "image"
+firmware_mount = "/vendor/modem_firmware"
+storage = "/vendor/bin/rmt_storage"
+tftp = "/vendor/bin/tftp_server"
+libraries = ["/system/lib64", "/vendor/lib64"]
+modules = [
+    "rmnet_core",
+    "rmnet_ctl",
+    "rmnet_shs",
+    "rmnet_offload",
+    "rmnet_perf",
+    "rmnet_perf_tether",
+    "rmnet_aps",
+    "rmnet_wlan",
+    "rmnet_mem",
+    "rmnet_sch",
+    # The link the call rides on is made by this one's probe, not by
+    # `rmnet_ctl`: without it the kernel has no `rmnet_ipa0` at all.
+    "ipanetm",
+]
+interface_prefix = "rmnet_"
+
 # The update server the stock updater of the Chinese system asks.
 [update]
 server = "https://update.miui.com/updates/miotaV3.php"
