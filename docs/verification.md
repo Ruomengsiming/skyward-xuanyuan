@@ -85,8 +85,16 @@ cargo ndk -t arm64-v8a --platform 30 clippy --locked --workspace --all-targets -
 > 早期一次误报：脚本把 `adb` 的 `Permission denied` 误读成"0 模块"，实际是权限不足，模块都在。
 > 结论以设备实际输出为准。
 
-另外三项真机结论：
+另外四项真机结论：
 
+- **开机第一帧曾被充电代码挡住 92.8 秒，`b3c9758` 已修。** `bring_up` 的最后一步是
+  `charging::start`，它把**第一次** raise 跑在调用线程上；raise 投票后端口电流没过阈值，就进
+  `GAUGE` 观测，本机实测耗掉 92.8 秒。日志时间线（kernel 启动为 0）：`recovery up` 3.06 s、
+  `omapi: eSE1 is connected` 8.90 s、`charging: charging: ...` 101.67 s、
+  **`the pages speak ...` 101.75 s**、`charging again` 146.60 s（第二次本来就在自己的线程上）。
+  同期 adb 10.9 s 就绪，所以电脑看着活着、屏幕却停在米标。两次 raise 改到同一线程后，真机观察是
+  **adb 一连上界面就出**，米标不再停留。这**只解决开机卡顿，充电本身仍未改善**，见
+  [STATUS.md](STATUS.md) P3。
 - **隐藏网络能自动连上，但第一次扫描会撞上还在跑的普通扫描。** `wlan` 的 `SCAN` 撞上
   `FAIL-BUSY` 时结果被丢弃，隐藏 AP 不在结果里（无 ssid 的扫描结果里本来就没有它），此后
   不再有 ssid-scan，必须进一次 WLAN 页才会再扫。修法是 `pending: bool`：`SCAN` 失败置位，
