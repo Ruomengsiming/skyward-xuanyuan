@@ -382,21 +382,27 @@ fn release_at(at: &Path, mounted: &str) -> Result<String> {
 /// later, saying what the supplies read either side of each raise.
 ///
 /// A failure is said and nothing else: the recovery works on what current it is
-/// given, so charging is not a step the rest waits for. The second raise is on
-/// a thread of its own for the same reason.
+/// given, so charging is not a step the rest waits for. Both raises are on a
+/// thread of their own for that reason — the first may watch the gauge for a
+/// minute or more, and the pages have to be drawn before it ends.
 pub fn start(charging: Option<&Charging>) {
     let Some(charging) = charging else {
         let _ = skyward_sys::kmsg("charging: the configuration names no current to raise");
         return;
     };
     let want = charging.input_current_limit;
-    let _ = step("charging", || raise_and_report(want));
+    // The first raise ran here, on the thread the pages are drawn on, and took
+    // the bootloader's logo with it: on this phone it votes, finds the port
+    // moved but not by enough, and watches the gauge for `GAUGE`, which was
+    // 92 seconds of a phone that looked dead. `RAISE` keeps the two raises
+    // from overlapping, as it did when only the second was on a thread.
     let raised = std::thread::Builder::new().name("charging".into()).spawn(move || {
+        let _ = step("charging", || raise_and_report(want));
         std::thread::sleep(AGAIN);
         let _ = step("charging again", || raise_and_report(want));
     });
     if let Err(e) = raised {
-        let _ = skyward_sys::kmsg(&format!("charging: no thread for the second raise: {e}"));
+        let _ = skyward_sys::kmsg(&format!("charging: no thread for the raise: {e}"));
     }
 }
 
