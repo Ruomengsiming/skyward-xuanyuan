@@ -66,6 +66,10 @@ pub struct DeviceConfig {
     /// The vibration motor's click, on phones that have one.
     #[serde(default)]
     pub haptics: Option<Haptics>,
+    /// The current the charger takes in, on phones whose recovery leaves it
+    /// at the port's floor.
+    #[serde(default)]
+    pub charging: Option<Charging>,
     /// The recovery's own logd, on phones whose recovery leaves out
     /// libraries it needs.
     #[serde(default)]
@@ -204,6 +208,15 @@ pub struct Modem {
     /// Where that partition is mounted while the modem starts, which is also
     /// what the firmware loader is pointed at.
     pub firmware_mount: String,
+    /// The partition the subsystems that are not the modem's are read from —
+    /// the IPA's own firmware and the DSPs' images — as the phone's own table
+    /// names it, without the slot it is of: `modem` on a phone whose modem's
+    /// firmware is on a partition of its own. It is mounted where and as the
+    /// phone's own table mounts it, which is where the recovery's own init has
+    /// already mounted it, so this only ever mounts one the recovery left
+    /// unmounted. Empty on a phone whose recovery reads those images already.
+    #[serde(default)]
+    pub vendor_firmware_partition: String,
     /// The program that serves the modem's RAM storage: without it the modem
     /// starts, and the phone resets whole a few seconds later.
     pub storage: String,
@@ -288,6 +301,17 @@ pub struct Haptics {
     /// magnitude between none and the full one it is given.
     #[serde(default)]
     pub scale_samples: bool,
+}
+
+/// The current the charger is to take from the port, which a recovery leaves
+/// at the floor its driver starts from: Android raises it from its health
+/// service and the phone maker's own charging programs, and a recovery runs
+/// none of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct Charging {
+    /// What the charger may take, in µA: 900000 is the 900 mA a port of the
+    /// phone's own charger offers.
+    pub input_current_limit: u64,
 }
 
 /// How strongly the click plays, each as a share of the most its waveform
@@ -629,6 +653,9 @@ impl DeviceConfig {
                 "[haptics] strength: {lightest} and {strongest} are not shares rising from above 0 to at most 1"
             );
         }
+        if let Some(charging) = &cfg.charging {
+            ensure!(charging.input_current_limit > 0, "[charging] input_current_limit: 0 is not a current the charger may take");
+        }
         if let Some(logd) = &cfg.logd {
             for library in &logd.libraries {
                 let path = Path::new(library);
@@ -701,6 +728,11 @@ impl DeviceConfig {
                 modem.firmware_path
             );
             ensure!(from_the_top(Path::new(&modem.firmware_mount)), "[modem] firmware_mount: {} is not an absolute path", modem.firmware_mount);
+            let vendor = &modem.vendor_firmware_partition;
+            ensure!(
+                vendor.is_empty() || !vendor.contains('/'),
+                "[modem] vendor_firmware_partition: {vendor} is not a partition's name"
+            );
             for program in [&modem.storage, &modem.tftp] {
                 ensure!(from_the_top(Path::new(program)), "[modem] {program} is not an absolute path");
             }
@@ -784,6 +816,18 @@ mod tests {
             let s = format!("{resonance}\nstrength = {{ lightest = {lightest:?}, strongest = {strongest:?} }}");
             assert!(with(&s).is_err(), "{lightest} to {strongest} is refused");
         }
+    }
+
+    #[test]
+    fn xuanyuan_raises_the_current_its_charger_takes_in() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/xuanyuan.toml")).unwrap();
+        let charging = cfg.charging.expect("the 15 Ultra's charger stops at the port's floor");
+        assert_eq!(charging.input_current_limit, 900_000, "in µA, the unit the kernel's own limit file takes");
+        let with = |current: &str| DeviceConfig::parse(&format!("[device]\ncodename = \"x\"\n[charging]\ninput_current_limit = {current}\n"));
+        assert_eq!(with("900000").unwrap().charging, Some(Charging { input_current_limit: 900_000 }));
+        assert!(with("0").is_err(), "no current at all");
+        assert!(with("\"900000\"").is_err(), "a current as a string");
+        assert_eq!(DeviceConfig::parse("[device]\ncodename = \"x\"\n").unwrap().charging, None, "a phone may need none");
     }
 
     #[test]
@@ -1063,6 +1107,10 @@ mod tests {
         assert_eq!(modem.remoteproc, "4080000.remoteproc-mss", "the instance is found by its name: the kernel renumbers them every boot");
         assert_eq!((modem.firmware_partition.as_str(), modem.firmware_path.as_str()), ("modemfirmware_a", "image"));
         assert_eq!(modem.firmware_mount, "/vendor/modem_firmware");
+        assert_eq!(
+            modem.vendor_firmware_partition, "modem",
+            "the IPA's own firmware is on the modem partition, not on the one the modem's images are on"
+        );
         assert_eq!((modem.storage.as_str(), modem.tftp.as_str()), ("/vendor/bin/rmt_storage", "/vendor/bin/tftp_server"));
         assert_eq!(modem.interface_prefix, "rmnet_");
         assert_eq!(modem.modules.first().map(String::as_str), Some("rmnet_core"), "the modules that ride on it come after");
@@ -1078,6 +1126,10 @@ tftp = \"/vendor/bin/tftp_server\"\nmodules = [\"rmnet_core\"]\ninterface_prefix
         assert!(edited("firmware_partition = \"modemfirmware_a\"", "firmware_partition = \"by-name/modemfirmware_a\"").is_err());
         assert!(edited("firmware_path = \"image\"", "firmware_path = \"/image\"").is_err());
         assert!(edited("firmware_mount = \"/vendor/modem_firmware\"", "firmware_mount = \"vendor/modem_firmware\"").is_err());
+        assert!(
+            edited("interface_prefix = \"rmnet_\"", "vendor_firmware_partition = \"by-name/modem\"\ninterface_prefix = \"rmnet_\"")
+                .is_err()
+        );
         assert!(edited("storage = \"/vendor/bin/rmt_storage\"", "storage = \"rmt_storage\"").is_err());
         assert!(edited("modules = [\"rmnet_core\"]", "modules = [\"rmnet_core.ko\"]").is_err());
         assert!(edited("interface_prefix = \"rmnet_\"", "interface_prefix = \"\"").is_err());

@@ -1,0 +1,621 @@
+//! The two rules the downlink needs in the IPA's own filter table.
+//!
+//! A call's packets are routed by the IPA's three tables. Two of them the
+//! kernel makes by itself when the data path is programmed: the headers, and
+//! the default WAN routing table `ipa_dflt_wan_rt`, whose own rules point at
+//! the pipe the apps read the downlink from. The third — the filter table,
+//! which is what sends a packet into that routing table at all — the kernel
+//! never writes, because on a phone with its own system running it is IPACM
+//! that writes it. A recovery has no IPACM, so the two catch-all rules that
+//! point at the default WAN routing table are sent from here, one per address
+//! family, through the driver's own control device.
+//!
+//! Nothing here creates a table, changes one, or removes a module: the
+//! headers and the routing tables are the kernel's, and the only thing added
+//! is a rule of this module's own, which `del` takes back out again.
+//!
+//! The layout of everything sent through the device is the kernel's own
+//! `include/uapi/linux/msm_ipa.h`, copied field for field; the sizes and
+//! offsets asserted at the bottom of this file were printed from that header
+//! by a C compiler, not counted by hand.
+
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+use anyhow::{Context, Result, bail, ensure};
+
+/// The driver's control device, which is what every request below goes to.
+const IPA_DEVICE: &str = "/dev/ipa";
+
+/// The ioctl numbers, as the kernel's own `_IOWR`/`_IOR` macros fold them:
+/// the direction in the top two bits, the size of the pointer the macro was
+/// given in the next fourteen, the magic `0xcf` below that, and the request
+/// number at the bottom. Each is written with the request number it was
+/// folded from, so that a kernel whose numbering moved is found by reading
+/// this rather than by watching a call lose its downlink.
+const IPA_IOC_ADD_FLT_RULE: u64 = 0xc008_cf04; // _IOWR(0xcf, 4, struct ipa_ioc_add_flt_rule *)
+const IPA_IOC_DEL_FLT_RULE: u64 = 0xc008_cf05; // _IOWR(0xcf, 5, struct ipa_ioc_del_flt_rule *)
+const IPA_IOC_GET_RT_TBL: u64 = 0xc008_cf0d; // _IOWR(0xcf, 13, struct ipa_ioc_get_rt_tbl *)
+const IPA_IOC_PUT_RT_TBL: u64 = 0x4004_cf0e; // _IOW(0xcf, 14, uint32_t)
+const IPA_IOC_QUERY_EP_MAPPING: u64 = 0x8004_cf21; // _IOR(0xcf, 33, uint32_t)
+
+/// The longest name a table can be given.
+const IPA_RESOURCE_NAME_MAX: usize = 32;
+
+/// The routing table the kernel makes for the downlink: its own rules send
+/// what it routes to the pipe the apps read the call from.
+pub const WAN_RT_TABLE: &str = "ipa_dflt_wan_rt";
+
+/// The two address families, numbered as the driver numbers them.
+pub const V4: u32 = 0;
+pub const V6: u32 = 1;
+
+/// Pass the packet to the routing table the rule names, which is what a
+/// catch-all rule for the downlink is for.
+const IPA_PASS_TO_ROUTING: u32 = 0;
+
+/// The driver's own clients, by the numbers it gives them. The names are the
+/// header's, not this module's: a rule is installed on the pipe of one of
+/// them, and which one carries the downlink is the one thing about this file
+/// that a device has to answer.
+pub const APPS_WAN_PROD: u32 = 34;
+pub const APPS_WAN_CONS: u32 = 35;
+pub const Q6_WAN_PROD: u32 = 52;
+
+/// The client whose pipe the rules are installed on.
+///
+/// The routing table the rules name is the one whose own rules end at
+/// `APPS_WAN_CONS`, so the rules belong on the pipe the downlink arrives on
+/// and not on the one the uplink leaves by: a catch-all on the uplink's pipe
+/// would send every packet the apps send back to the apps. The modem is the
+/// one that sends the downlink, and `Q6_WAN_PROD` is the modem's own
+/// producer pipe, so that is where they go. The uplink's own filter rules
+/// are the kernel's, installed on `APPS_WAN_PROD` (`rmnet_ipa.c`), which is
+/// how the two are known to be different tables.
+pub const FLT_EP_DEFAULT: u32 = Q6_WAN_PROD;
+
+/// The client to install on, where a run names one of its own: the pipe a
+/// rule belongs on is the one thing here that cannot be settled from this
+/// side, so a run can try the other without being rebuilt.
+pub fn flt_ep() -> u32 {
+    std::env::var("SKYWARD_IPA_FLT_EP")
+        .ok()
+        .and_then(|named| named.trim().parse().ok())
+        .unwrap_or(FLT_EP_DEFAULT)
+}
+
+/// One routing or filtering rule's attributes, all of them zero for a rule
+/// that matches everything: a mask of zero is what makes a rule a catch-all.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Attrib {
+    words: [u32; 38],
+}
+
+/// The equation form of a rule's attributes, likewise all zero for a rule
+/// that asks nothing of the packet beyond its address family.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EqAttrib {
+    words: [u32; 46],
+}
+
+/// `struct ipa_flt_rule`, field for field.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FltRule {
+    retain_hdr: u8,
+    to_uc: u8,
+    action: u32,
+    rt_tbl_hdl: u32,
+    attrib: Attrib,
+    eq_attrib: EqAttrib,
+    rt_tbl_idx: u32,
+    eq_attrib_type: u8,
+    max_prio: u8,
+    hashable: u8,
+    rule_id: u16,
+    set_metadata: u8,
+    pdn_idx: u8,
+}
+
+impl FltRule {
+    /// A rule that matches every packet of its family and hands it to
+    /// `rt_tbl_hdl`. Nothing is asked of the packet, so both the attribute
+    /// mask and the equation are zero, and nothing is hashed: a rule that
+    /// matches everything has no key to be looked up by.
+    fn catch_all(rt_tbl_hdl: u32) -> Self {
+        Self {
+            retain_hdr: 0,
+            to_uc: 0,
+            action: IPA_PASS_TO_ROUTING,
+            rt_tbl_hdl,
+            attrib: Attrib { words: [0; 38] },
+            eq_attrib: EqAttrib { words: [0; 46] },
+            rt_tbl_idx: 0,
+            eq_attrib_type: 0,
+            max_prio: 0,
+            hashable: 0,
+            rule_id: 0,
+            set_metadata: 0,
+            pdn_idx: 0,
+        }
+    }
+}
+
+/// `struct ipa_flt_rule_add`, field for field.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FltRuleAdd {
+    rule: FltRule,
+    at_rear: u8,
+    flt_rule_hdl: u32,
+    status: i32,
+}
+
+/// `struct ipa_ioc_add_flt_rule`, with room for the one rule it is sent with.
+///
+/// The kernel reads the header of a fixed size and then as many rules as
+/// `num_rules` says follow it back to back, so a single rule is part of this
+/// message rather than a second allocation behind a pointer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AddFltRule {
+    commit: u8,
+    ip: u32,
+    ep: u32,
+    global: u8,
+    num_rules: u8,
+    rules: [FltRuleAdd; 1],
+}
+
+/// `struct ipa_flt_rule_del`, field for field.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FltRuleDel {
+    hdl: u32,
+    status: i32,
+}
+
+/// `struct ipa_ioc_del_flt_rule`, with room for the one handle it is sent
+/// with.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DelFltRule {
+    commit: u8,
+    ip: u32,
+    num_hdls: u8,
+    hdl: [FltRuleDel; 1],
+}
+
+/// `struct ipa_ioc_get_rt_tbl`, field for field.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GetRtTbl {
+    ip: u32,
+    name: [u8; IPA_RESOURCE_NAME_MAX],
+    hdl: u32,
+}
+
+/// The driver's control device, held open for as long as its tables are being
+/// asked about.
+pub struct Ipa {
+    fd: OwnedFd,
+}
+
+impl Ipa {
+    /// Open the driver's control device, saying why where it cannot be.
+    ///
+    /// The device is `root` and mode `0600`, so a run that is not root is
+    /// refused here rather than by the first request, which is the answer
+    /// worth having: it says the rules were never asked for at all.
+    pub fn open() -> Result<Self> {
+        let path = std::ffi::CString::new(IPA_DEVICE).expect("the device path holds no NUL");
+        // SAFETY: the path is a valid C string and the flags are ones open takes.
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            let said = format!("{} could not be opened: {error} ({})", IPA_DEVICE, errno(error.raw_os_error()));
+            log(&said);
+            bail!("{said}");
+        }
+        // SAFETY: the fd was just made and nothing else holds it.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(Self { fd })
+    }
+
+    /// The pipe the driver gives `client`, or a negative number where the
+    /// driver gives it none. It is what says, on the phone itself, which of
+    /// the candidate clients are there to install on at all.
+    pub fn pipe_of(&self, client: u32) -> Result<i32> {
+        // SAFETY: the request takes the client number itself as its argument.
+        let answered = unsafe { libc::ioctl(self.fd.as_raw_fd(), IPA_IOC_QUERY_EP_MAPPING as _, client as libc::c_ulong) };
+        if answered < 0 {
+            let error = std::io::Error::last_os_error();
+            bail!("client {client} was refused a pipe: {error} ({})", errno(error.raw_os_error()));
+        }
+        Ok(answered as i32)
+    }
+
+    /// The handle of the routing table named `name` for the family `ip`.
+    ///
+    /// The driver counts the lookup, and the caller has to give the count
+    /// back with [`Ipa::put_rt_tbl`]. A table that is not there is answered
+    /// with `EFAULT` and no handle at all, which is the whole of what a run
+    /// that never made its tables looks like.
+    pub fn rt_tbl(&self, ip: u32, name: &str) -> Result<u32> {
+        ensure!(
+            name.len() < IPA_RESOURCE_NAME_MAX,
+            "{name} is too long a name for a routing table"
+        );
+        let mut asked = GetRtTbl {
+            ip,
+            name: [0; IPA_RESOURCE_NAME_MAX],
+            hdl: 0,
+        };
+        asked.name[..name.len()].copy_from_slice(name.as_bytes());
+        // SAFETY: the request is a struct the kernel reads and writes back in place.
+        let answered = unsafe { libc::ioctl(self.fd.as_raw_fd(), IPA_IOC_GET_RT_TBL as _, &mut asked as *mut GetRtTbl) };
+        if answered < 0 {
+            let error = std::io::Error::last_os_error();
+            bail!(
+                "{name} was not found for {}: the driver answered {answered}, {error} ({}), with handle {}",
+                family(ip),
+                errno(error.raw_os_error()),
+                asked.hdl
+            );
+        }
+        ensure!(
+            asked.hdl != 0,
+            "{name} was answered for {} with no handle at all",
+            family(ip)
+        );
+        Ok(asked.hdl)
+    }
+
+    /// Give back a routing table's lookup count.
+    pub fn put_rt_tbl(&self, hdl: u32) -> Result<()> {
+        let mut asked = hdl;
+        // SAFETY: the request takes the handle itself as its argument.
+        let answered = unsafe { libc::ioctl(self.fd.as_raw_fd(), IPA_IOC_PUT_RT_TBL as _, &mut asked as *mut u32) };
+        if answered < 0 {
+            let error = std::io::Error::last_os_error();
+            bail!("handle {hdl} was not given back: {error} ({})", errno(error.raw_os_error()));
+        }
+        Ok(())
+    }
+
+    /// Add one catch-all rule of the family `ip` on the pipe of `ep`, handing
+    /// every packet it matches to `rt_tbl_hdl`, and commit it to the hardware.
+    ///
+    /// The answer is the handle the rule was given. The driver's return value
+    /// is not what says the rule was added: it reports the commit, and a rule
+    /// the driver refused is left in the message with its own status set and
+    /// a return value of zero behind it. So the status is read, and a rule
+    /// with no handle is a rule that is not there.
+    pub fn add_flt(&self, ip: u32, ep: u32, rt_tbl_hdl: u32) -> Result<u32> {
+        let mut asked = AddFltRule {
+            commit: 1,
+            ip,
+            ep,
+            global: 0,
+            num_rules: 1,
+            rules: [FltRuleAdd {
+                rule: FltRule::catch_all(rt_tbl_hdl),
+                at_rear: 1,
+                flt_rule_hdl: 0,
+                status: 0,
+            }],
+        };
+        // SAFETY: the request is a struct the kernel reads and writes back in
+        // place, holding the one rule its own `num_rules` counts.
+        let answered = unsafe { libc::ioctl(self.fd.as_raw_fd(), IPA_IOC_ADD_FLT_RULE as _, &mut asked as *mut AddFltRule) };
+        let rule = asked.rules[0];
+        let error = std::io::Error::last_os_error();
+        if answered < 0 {
+            bail!(
+                "the {} rule for pipe {ep} was refused: the driver answered {answered}, {error} ({})",
+                family(ip),
+                errno(error.raw_os_error())
+            );
+        }
+        ensure!(
+            asked.num_rules == 1,
+            "the {} rule for pipe {ep} was answered with {} rules in place of the one sent",
+            family(ip),
+            asked.num_rules
+        );
+        ensure!(
+            rule.status == 0,
+            "the {} rule for pipe {ep} was not added: its own status is {}",
+            family(ip),
+            rule.status
+        );
+        ensure!(
+            rule.flt_rule_hdl != 0,
+            "the {} rule for pipe {ep} was answered as added but was given no handle",
+            family(ip)
+        );
+        Ok(rule.flt_rule_hdl)
+    }
+
+    /// Take a rule back out, which is how a run that stopped half way leaves
+    /// nothing behind.
+    pub fn del_flt(&self, ip: u32, hdl: u32) -> Result<()> {
+        let mut asked = DelFltRule {
+            commit: 1,
+            ip,
+            num_hdls: 1,
+            hdl: [FltRuleDel { hdl, status: 0 }],
+        };
+        // SAFETY: the request is a struct the kernel reads and writes back in place.
+        let answered = unsafe { libc::ioctl(self.fd.as_raw_fd(), IPA_IOC_DEL_FLT_RULE as _, &mut asked as *mut DelFltRule) };
+        let error = std::io::Error::last_os_error();
+        if answered < 0 {
+            bail!(
+                "the {} rule {hdl} was not taken out: the driver answered {answered}, {error} ({})",
+                family(ip),
+                errno(error.raw_os_error())
+            );
+        }
+        ensure!(
+            asked.hdl[0].status == 0,
+            "the {} rule {hdl} was not taken out: its own status is {}",
+            family(ip),
+            asked.hdl[0].status
+        );
+        Ok(())
+    }
+}
+
+/// The two files that dump the tables as the driver holds them.
+///
+/// Reading one writes the whole table to the kernel's log and returns nothing
+/// at all, which is not a failure: a run's log is where the table before the
+/// rules were added is read from afterwards, and the empty answer is what
+/// that looks like from here.
+const TABLES: [(&str, &str); 2] = [
+    ("/sys/kernel/debug/ipa/ip4_flt", "the v4 filter table"),
+    ("/sys/kernel/debug/ipa/ip4_rt", "the v4 routing table"),
+];
+
+/// Write the tables as they are now to the kernel's log, saying so.
+///
+/// This is what a run reads back when it has to know what the rules were
+/// added to: the dump is taken before they are added and again after, and the
+/// two are what says whether anything else moved.
+pub fn snapshot(when: &str) -> String {
+    let mut said = Vec::new();
+    for (path, named) in TABLES {
+        match std::fs::read(path) {
+            // The driver dumps to the log and answers with nothing, so the
+            // count of bytes coming back is only ever worth saying when it is
+            // not zero.
+            Ok(held) => said.push(format!(
+                "{named} is in the kernel log ({} bytes came back{})",
+                held.len(),
+                if held.is_empty() { ", which is how it dumps" } else { "" }
+            )),
+            Err(e) => said.push(format!("{named} was not dumped ({path}: {e})")),
+        }
+    }
+    let line = format!("{when}: {}", said.join("; "));
+    log(&line);
+    line
+}
+
+/// What a run says it found and did, one line at a time, in the kernel's log
+/// and on the console.
+fn log(line: &str) {
+    use std::io::Write;
+    if let Ok(mut kmsg) = std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
+        let _ = kmsg.write_all(format!("<6>skyward: cellular: ipa-flt: {line}\n").as_bytes());
+    }
+}
+
+/// Install the two rules the downlink needs, on the pipe of `ep`, and say
+/// what the driver answered.
+///
+/// The routing table is looked up first, and a lookup that finds nothing ends
+/// this without a rule being sent: the table is the kernel's, made when the
+/// data path was programmed, and a rule pointing at a table that is not there
+/// would be either refused or, worse, point at whatever the handle became.
+///
+/// The v4 rule is taken back out again where the v6 one cannot be added, so
+/// that a run that stopped half way leaves no rule behind.
+pub fn install(ep: u32) -> Result<String> {
+    log(&format!(
+        "install: asked to install on pipe of client {ep} ({}), for {WAN_RT_TABLE}",
+        client(ep)
+    ));
+    let before = snapshot("before the rules");
+    let ipa = Ipa::open().context("open the IPA's control device")?;
+    let mut said = Vec::new();
+    for (client, named) in [(APPS_WAN_PROD, "APPS_WAN_PROD"), (APPS_WAN_CONS, "APPS_WAN_CONS"), (Q6_WAN_PROD, "Q6_WAN_PROD")] {
+        let line = match ipa.pipe_of(client) {
+            Ok(pipe) if pipe >= 0 => format!("{named} ({client}) is pipe {pipe}"),
+            Ok(pipe) => format!("{named} ({client}) is given no pipe ({pipe})"),
+            Err(e) => format!("{named} ({client}) could not be asked: {e:#}"),
+        };
+        log(&line);
+        said.push(line);
+    }
+    let v4 = ipa
+        .rt_tbl(V4, WAN_RT_TABLE)
+        .context("look up the v4 default WAN routing table")?;
+    log(&format!("{WAN_RT_TABLE} for v4 is handle {v4}"));
+    let v6 = ipa
+        .rt_tbl(V6, WAN_RT_TABLE)
+        .context("look up the v6 default WAN routing table")?;
+    log(&format!("{WAN_RT_TABLE} for v6 is handle {v6}"));
+
+    let added = ipa
+        .add_flt(V4, ep, v4)
+        .context("add the v4 catch-all rule")?;
+    log(&format!("the v4 rule is handle {added}, on pipe of client {ep} ({}), handing everything to {v4}", client(ep)));
+    let added6 = match ipa.add_flt(V6, ep, v6) {
+        Ok(handle) => {
+            log(&format!("the v6 rule is handle {handle}, on pipe of client {ep} ({}), handing everything to {v6}", client(ep)));
+            handle
+        }
+        Err(e) => {
+            let back = match ipa.del_flt(V4, added) {
+                Ok(()) => format!("the v4 rule {added} was taken back out"),
+                Err(e) => format!("the v4 rule {added} could not be taken back out: {e:#}"),
+            };
+            log(&back);
+            let _ = ipa.put_rt_tbl(v4);
+            let _ = ipa.put_rt_tbl(v6);
+            snapshot("after the rules");
+            return Err(e).context(format!("add the v6 catch-all rule, with {back}"));
+        }
+    };
+    // The rules hold a count of their own on the table they name, so the
+    // count this lookup took is given back here rather than held to the end
+    // of the process.
+    for (ip, hdl) in [(V4, v4), (V6, v6)] {
+        if let Err(e) = ipa.put_rt_tbl(hdl) {
+            log(&format!("the {} lookup of {hdl} was not given back: {e:#}", family(ip)));
+        }
+    }
+    // The same reading again, so that the two dumps in the log are what says
+    // whether anything but this run's own rules moved.
+    snapshot("after the rules");
+    Ok(format!(
+        "{WAN_RT_TABLE} is {v4} for v4 and {v6} for v6; on the pipe of client {ep} ({}) the rules are {added} for v4 and {added6} for v6; {before}",
+        client(ep)
+    ))
+}
+
+/// Take the two rules back out, by the handles a run that installed them
+/// said they were given.
+pub fn rollback(ep: u32, v4: u32, v6: u32) -> Result<String> {
+    let ipa = Ipa::open().context("open the IPA's control device")?;
+    ipa.del_flt(V4, v4).context("take the v4 catch-all rule out")?;
+    log(&format!("the v4 rule {v4} was taken out"));
+    ipa.del_flt(V6, v6).context("take the v6 catch-all rule out")?;
+    log(&format!("the v6 rule {v6} was taken out"));
+    Ok(format!("the rules {v4} and {v6} are out of the pipe of client {ep} ({})", client(ep)))
+}
+
+/// The address family as the driver's names for it read, for a line of log.
+fn family(ip: u32) -> &'static str {
+    match ip {
+        V4 => "v4",
+        V6 => "v6",
+        _ => "another family",
+    }
+}
+
+/// A client's name, for the ones a rule here is installed for. Any other is
+/// said by its number alone, since a name for it would be a guess.
+fn client(value: u32) -> &'static str {
+    match value {
+        APPS_WAN_PROD => "APPS_WAN_PROD",
+        APPS_WAN_CONS => "APPS_WAN_CONS",
+        Q6_WAN_PROD => "Q6_WAN_PROD",
+        _ => "an unnamed client",
+    }
+}
+
+/// An errno by the name the kernel gives it, which is what a run's log is
+/// read by: the number alone says less than the name.
+fn errno(value: Option<i32>) -> &'static str {
+    match value {
+        Some(libc::EPERM) => "EPERM",
+        Some(libc::ENOENT) => "ENOENT",
+        Some(libc::EINVAL) => "EINVAL",
+        Some(libc::EFAULT) => "EFAULT, which is how the driver answers a table it does not have",
+        Some(libc::ENODEV) => "ENODEV",
+        Some(libc::EBUSY) => "EBUSY",
+        Some(libc::EEXIST) => "EEXIST",
+        Some(libc::ENOMEM) => "ENOMEM",
+        Some(libc::EOPNOTSUPP) => "EOPNOTSUPP",
+        _ => "an errno this does not name",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sizes and offsets below are the ones a C compiler printed from the
+    /// kernel's own `include/uapi/linux/msm_ipa.h`. They are what makes a
+    /// request mean what the kernel reads it as: a struct one field out of
+    /// place is a rule written over the wrong part of a message.
+    #[test]
+    fn a_rule_is_the_size_and_shape_the_kernel_reads() {
+        assert_eq!(std::mem::size_of::<Attrib>(), 152);
+        assert_eq!(std::mem::size_of::<EqAttrib>(), 184);
+        assert_eq!(std::mem::size_of::<FltRule>(), 360);
+        assert_eq!(std::mem::size_of::<FltRuleAdd>(), 372);
+        assert_eq!(std::mem::size_of::<AddFltRule>(), 16 + 372);
+        assert_eq!(std::mem::size_of::<DelFltRule>(), 12 + 8);
+        assert_eq!(std::mem::size_of::<GetRtTbl>(), 40);
+    }
+
+    #[test]
+    fn a_rule_puts_its_fields_where_the_kernel_reads_them() {
+        let rule = std::mem::offset_of!(FltRule, rule_id);
+        assert_eq!(std::mem::offset_of!(FltRule, retain_hdr), 0);
+        assert_eq!(std::mem::offset_of!(FltRule, to_uc), 1);
+        assert_eq!(std::mem::offset_of!(FltRule, action), 4);
+        assert_eq!(std::mem::offset_of!(FltRule, rt_tbl_hdl), 8);
+        assert_eq!(std::mem::offset_of!(FltRule, attrib), 12);
+        assert_eq!(std::mem::offset_of!(FltRule, eq_attrib), 164);
+        assert_eq!(std::mem::offset_of!(FltRule, rt_tbl_idx), 348);
+        assert_eq!(std::mem::offset_of!(FltRule, eq_attrib_type), 352);
+        assert_eq!(std::mem::offset_of!(FltRule, max_prio), 353);
+        assert_eq!(std::mem::offset_of!(FltRule, hashable), 354);
+        assert_eq!(rule, 356);
+        assert_eq!(std::mem::offset_of!(FltRule, set_metadata), 358);
+        assert_eq!(std::mem::offset_of!(FltRule, pdn_idx), 359);
+    }
+
+    #[test]
+    fn a_message_puts_its_header_where_the_kernel_reads_it() {
+        assert_eq!(std::mem::offset_of!(AddFltRule, commit), 0);
+        assert_eq!(std::mem::offset_of!(AddFltRule, ip), 4);
+        assert_eq!(std::mem::offset_of!(AddFltRule, ep), 8);
+        assert_eq!(std::mem::offset_of!(AddFltRule, global), 12);
+        assert_eq!(std::mem::offset_of!(AddFltRule, num_rules), 13);
+        assert_eq!(std::mem::offset_of!(AddFltRule, rules), 16);
+        assert_eq!(std::mem::offset_of!(FltRuleAdd, at_rear), 360);
+        assert_eq!(std::mem::offset_of!(FltRuleAdd, flt_rule_hdl), 364);
+        assert_eq!(std::mem::offset_of!(FltRuleAdd, status), 368);
+        assert_eq!(std::mem::offset_of!(DelFltRule, commit), 0);
+        assert_eq!(std::mem::offset_of!(DelFltRule, ip), 4);
+        assert_eq!(std::mem::offset_of!(DelFltRule, num_hdls), 8);
+        assert_eq!(std::mem::offset_of!(DelFltRule, hdl), 12);
+        assert_eq!(std::mem::offset_of!(GetRtTbl, ip), 0);
+        assert_eq!(std::mem::offset_of!(GetRtTbl, name), 4);
+        assert_eq!(std::mem::offset_of!(GetRtTbl, hdl), 36);
+    }
+
+    /// The request numbers are folded from the header's own, and a kernel
+    /// that moved one would take a rule as a request for something else.
+    #[test]
+    fn a_request_number_is_the_one_the_header_folds() {
+        // _IOWR(0xcf, 4, struct ipa_ioc_add_flt_rule *): write|read, a pointer's size, magic, number.
+        let folded = (3u64 << 30) | (8 << 16) | (0xcf << 8) | 4;
+        assert_eq!(IPA_IOC_ADD_FLT_RULE, folded);
+        let folded = (3u64 << 30) | (8 << 16) | (0xcf << 8) | 5;
+        assert_eq!(IPA_IOC_DEL_FLT_RULE, folded);
+        let folded = (3u64 << 30) | (8 << 16) | (0xcf << 8) | 13;
+        assert_eq!(IPA_IOC_GET_RT_TBL, folded);
+        let folded = (1u64 << 30) | (4 << 16) | (0xcf << 8) | 14;
+        assert_eq!(IPA_IOC_PUT_RT_TBL, folded);
+        let folded = (2u64 << 30) | (4 << 16) | (0xcf << 8) | 33;
+        assert_eq!(IPA_IOC_QUERY_EP_MAPPING, folded);
+    }
+
+    #[test]
+    fn a_catch_all_rule_asks_nothing_of_the_packet() {
+        let rule = FltRule::catch_all(7);
+        assert_eq!(rule.action, IPA_PASS_TO_ROUTING);
+        assert_eq!(rule.rt_tbl_hdl, 7);
+        assert!(rule.attrib.words.iter().all(|word| *word == 0));
+        assert!(rule.eq_attrib.words.iter().all(|word| *word == 0));
+        assert_eq!(rule.eq_attrib_type, 0);
+        assert_eq!(rule.hashable, 0);
+    }
+}

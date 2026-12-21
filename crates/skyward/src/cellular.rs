@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use skyward_config::Modem;
+use skyward_net::ipa;
 use skyward_net::qmi::{self, Client, Endpoint, Socket, service};
 use skyward_net::rmnet;
 
@@ -31,8 +32,18 @@ const REMOTEPROC: &str = "/sys/class/remoteproc";
 /// the IPA's own firmware out of the search, which resets the whole phone —
 /// and written only as the fallback for a modem that will not start.
 const LOADER_PATH: &str = "/sys/module/firmware_class/parameters/path";
-/// Where the phone's own programs read the modem's images from.
-const VENDOR_IMAGES: &str = "/vendor/firmware_mnt/image";
+/// Where the phone's own table mounts the modem partition, which is where the
+/// subsystems that are not the modem's are read from: `ipa_fws.mdt` and the
+/// DSPs' images are there, and the recovery's own init has mounted it before
+/// this run.
+const VENDOR_FIRMWARE: &str = "/vendor/firmware_mnt";
+/// The folder the recovery's ueventd searches the loader's images in, which on
+/// this phone is a link into [`VENDOR_FIRMWARE`]'s image folder.
+const VENDOR_LINK: &str = "/vendor/firmware";
+/// The image the IPA driver asks the firmware loader for. Without it the driver
+/// never starts its MHI, no `rmnet_ipa0` is made, and a data call has nothing
+/// to ride on.
+const IPA_FIRMWARE: &str = "ipa_fws.mdt";
 /// Where the kernel keeps the readings of its own drivers, and the name it is
 /// mounted by. A recovery mounts neither, so the folder the driver's counters
 /// live in is not there until this run mounts it.
@@ -59,6 +70,18 @@ const REGISTERING: Duration = Duration::from_secs(75);
 /// How often that wait asks the serving system again: the modem re-registers
 /// as its own work finishes, and asking four times a second says nothing new.
 const REGISTERING_POLL: Duration = Duration::from_secs(2);
+/// How many times the modem may restart itself under that wait before the
+/// wait is believed to be hopeless: each restart starts the budget again, and
+/// a modem that restarts for ever would otherwise be waited for for ever.
+const SSR_RESTARTS: u32 = 3;
+/// How long a card the modem has just been given has to come out of
+/// `initializing`, and how often it is asked.
+///
+/// `initializing` is the state a card is in while the modem is still doing
+/// its own card work, which on a cold start takes tens of seconds: the first
+/// run of this step made one look and read that as the card's answer.
+const SIM_READY: Duration = Duration::from_secs(90);
+const SIM_POLL: Duration = Duration::from_secs(2);
 /// How often each of those waits looks again.
 const POLL: Duration = Duration::from_millis(250);
 
@@ -264,7 +287,7 @@ fn dialing(modem: &Modem, wifi: Option<&str>, apn: Option<&str>, subscription: u
     // a reset of the whole phone. So the call waits for the serving system to
     // say both, and a wait that runs out ends the run: it is never tried
     // anyway.
-    step("registration", || registration(&services, REGISTERING))?;
+    step("registration", || registration(&mut services, modem, REGISTERING))?;
     let apn = match apn.filter(|a| !a.is_empty()) {
         Some(named) => named.to_string(),
         None => step("apn", || resolve_apn(&services))?,
@@ -300,6 +323,14 @@ fn dialing(modem: &Modem, wifi: Option<&str>, apn: Option<&str>, subscription: u
     step("address", || address(&settings))?;
     step("ipa", || programme(channel.link))?;
     step("route", || route(&settings))?;
+    // The rules the downlink needs in the IPA's own filter table, which the
+    // kernel never writes and which nothing else here writes either. They go
+    // in after the route so that a call that cannot be reached is already
+    // said, and a run whose rules cannot be installed still ends with the
+    // readings below: a downlink that carries nothing is read against them.
+    if step("ipa-flt", flt).is_err() {
+        told("ipa-flt: the dial carries on without a rule of its own");
+    }
     step("dns", || resolv(wifi, &settings.dns))?;
     // The same reading as before the call, for a run that ends here: the two
     // counts together say what the call and the channel did, and one alone
@@ -480,38 +511,187 @@ fn mount_debugfs_at(at: &Path) -> Result<()> {
         .with_context(|| format!("mount {DEBUGFS_DEVICE} at {}", at.display()))
 }
 
-/// Mount the partition the modem's firmware is on, read-only, where the
-/// loader and the phone's own programs can read it.
+/// Mount the partition the modem's firmware is on, read-only, where the loader
+/// and the phone's own programs can read it, and say what the folder the other
+/// subsystems' images are in holds.
+///
+/// The phone has two firmware partitions and they are not the same one:
+/// `modemfirmware_a` holds the modem's own images, `modem_a` holds `ipa_fws`
+/// and the DSPs'. The first is mounted here, at [`Modem::firmware_mount`]. The
+/// second is mounted by the recovery's own init at [`VENDOR_FIRMWARE`], and an
+/// earlier run of this step mounted the first one's image folder *over* the
+/// second's, which covered `ipa_fws.mdt`, left the IPA without its firmware for
+/// the whole boot, and made the data call unmakeable. So nothing is mounted
+/// over that folder here: it is used as it is found, mounted from its own
+/// partition only where the recovery has left it unmounted, and the image the
+/// IPA asks for is read back afterwards and said, the step failing where none
+/// of the loader's folders has it.
 fn mount_firmware(modem: &Modem) -> Result<String> {
     let at = Path::new(&modem.firmware_mount);
-    if skyward_block::mount::is_mount_point(at)? {
-        return Ok(format!("{} is mounted already", at.display()));
-    }
-    std::fs::create_dir_all(at).with_context(|| format!("make {} for the firmware", at.display()))?;
     let device = Path::new(skyward_block::BY_NAME).join(&modem.firmware_partition);
+    let mut said = Vec::new();
+    if skyward_block::mount::is_mount_point(at)? {
+        said.push(format!("{} ({}) is mounted already at {}", reached(&device), mounted_at(at), at.display()));
+    } else {
+        std::fs::create_dir_all(at).with_context(|| format!("make {} for the firmware", at.display()))?;
+        let filesystem = skyward_block::mount::mount_ro(&device, at)
+            .with_context(|| format!("mount {} at {}", device.display(), at.display()))?;
+        let images = at.join(&modem.firmware_path);
+        let held = std::fs::read_dir(&images)
+            .with_context(|| format!("read {} on {}", modem.firmware_path, modem.firmware_partition))?
+            .count();
+        ensure!(held > 0, "{} holds no image", images.display());
+        said.push(format!(
+            "mounted {} ({filesystem}) at {}, {held} images, and nothing else is mounted over it",
+            reached(&device),
+            at.display()
+        ));
+    }
+    said.push(vendor_firmware(modem));
+    said.push(ipa_reach()?);
+    Ok(said.join("; "))
+}
+
+/// What the folder the other subsystems' images are in is mounted from, and
+/// what the folder the loader searches is, as one line: mounted here where the
+/// recovery has left it unmounted, and left exactly as it is where it has not.
+///
+/// A folder already mounted is never mounted over: the recovery's init mounts
+/// `modem_a` there, and covering that mount is what an earlier run of this step
+/// did.
+fn vendor_firmware(modem: &Modem) -> String {
+    let at = Path::new(VENDOR_FIRMWARE);
+    let mounted = skyward_block::mount::is_mount_point(at).unwrap_or(false);
+    let mut said = match mounted {
+        true => format!("{VENDOR_FIRMWARE} ({}) is mounted already and is left as it is", mounted_at(at)),
+        false => match mount_vendor_firmware(modem, at) {
+            Ok(now) => now,
+            Err(e) => format!("{VENDOR_FIRMWARE} is NOT mounted and was not mounted ({e:#})"),
+        },
+    };
+    said.push_str(&format!(
+        "; {}; it holds {}, and {VENDOR_LINK} is {}",
+        partition_at(&modem.vendor_firmware_partition),
+        held(at),
+        link_at()
+    ));
+    said
+}
+
+/// Mount the partition the other subsystems' images are on where the recovery
+/// has left the folder they are read from unmounted: the partition's own
+/// device, read-only, found by the name the phone's own table gives it and by
+/// its slot where the table names it without one.
+///
+/// This is normally never made, since this phone's init mounts the partition at
+/// [`VENDOR_FIRMWARE`] and binds its image folder at [`VENDOR_LINK`] before
+/// anything of this recovery's runs. A mount made here carries none of the label
+/// that one does, which is what the loader's own rules read by while the phone
+/// enforces them.
+fn mount_vendor_firmware(modem: &Modem, at: &Path) -> Result<String> {
+    let partition = &modem.vendor_firmware_partition;
+    ensure!(
+        !partition.is_empty(),
+        "the phone's own table names no partition of its own to mount at {}, and a boot without the images there is one \
+         whose IPA never starts",
+        at.display()
+    );
+    let device = match skyward_block::fstab::partition(partition) {
+        Ok(Some(entry)) => PathBuf::from(skyward_block::fstab::device(&entry)?),
+        _ => Path::new(skyward_block::BY_NAME).join(partition),
+    };
+    std::fs::create_dir_all(at).with_context(|| format!("make {} for the firmware", at.display()))?;
     let filesystem = skyward_block::mount::mount_ro(&device, at)
         .with_context(|| format!("mount {} at {}", device.display(), at.display()))?;
-    let images = at.join(&modem.firmware_path);
-    let held = std::fs::read_dir(&images)
-        .with_context(|| format!("read {} on {}", modem.firmware_path, modem.firmware_partition))?
-        .count();
-    ensure!(held > 0, "{} holds no image", images.display());
-    let shown = std::fs::canonicalize(&device).map(|p| p.display().to_string()).unwrap_or_else(|_| device.display().to_string());
-    let mut done = format!("mounted {shown} ({filesystem}) at {}, {held} images", at.display());
-    // The phone's own programs read the images from the vendor partition's
-    // firmware folder, which a recovery mounts without the modem's images in
-    // it. The folder is shown there too, so a program that asks by that path
-    // finds them; the kernel's loader is left reading its own folders, and
-    // this mount is under none of them, so the modem's own firmware is found
-    // through the copy shown there.
-    let vendor = Path::new(VENDOR_IMAGES);
-    if vendor.is_dir() && !skyward_block::mount::is_mount_point(vendor)? {
-        match skyward_block::mount::bind(&images, vendor) {
-            Ok(()) => done.push_str(&format!(", shown at {VENDOR_IMAGES}")),
-            Err(e) => done.push_str(&format!(", not shown at {VENDOR_IMAGES}: {e:#}")),
+    Ok(format!("mounted {} ({filesystem}) at {}", reached(&device), at.display()))
+}
+
+/// Read the image the IPA driver asks the firmware loader for out of every
+/// folder the loader of a recovery searches, and say which of them has it.
+///
+/// The step fails where none of them does, and says which folder each was
+/// looked for in: an IPA that never loaded its firmware makes no `rmnet_ipa0`,
+/// and the call this run dials then has no link under it. Failing here, at the
+/// mount, is what names the folder that was covered and by what, which a
+/// failure at the link does not.
+fn ipa_reach() -> Result<String> {
+    let folders = [format!("{VENDOR_FIRMWARE}/image"), String::from(VENDOR_LINK), String::from("/firmware/image")];
+    let mut said = Vec::new();
+    let mut read = false;
+    for folder in &folders {
+        let file = Path::new(folder).join(IPA_FIRMWARE);
+        match std::fs::File::open(&file) {
+            Ok(opened) => {
+                let size = opened.metadata().map(|m| m.len()).unwrap_or(0);
+                said.push(format!("{IPA_FIRMWARE} is read from {} ({size} bytes)", file.display()));
+                read = true;
+            }
+            Err(e) => said.push(format!("{} cannot be read ({e})", file.display())),
         }
     }
-    Ok(done)
+    ensure!(
+        read,
+        "{IPA_FIRMWARE} is in none of the folders the firmware loader searches, so the IPA never starts and the call has \
+         nothing to ride on: {}",
+        said.join("; ")
+    );
+    Ok(said.join("; "))
+}
+
+/// What the kernel's own table says is mounted at `at`, as the filesystem it is.
+fn mounted_at(at: &Path) -> String {
+    match skyward_block::mount::visible(at) {
+        Ok(Some(shown)) => shown.filesystem,
+        Ok(None) => String::from("nothing"),
+        Err(e) => format!("unreadable ({e:#})"),
+    }
+}
+
+/// How many entries a folder holds, or that it cannot be read.
+fn held(at: &Path) -> String {
+    match std::fs::read_dir(at) {
+        Ok(entries) => format!("{} entries", entries.flatten().count()),
+        Err(e) => format!("nothing that can be read ({e})"),
+    }
+}
+
+/// What [`VENDOR_LINK`] is: the recovery's own init binds [`VENDOR_FIRMWARE`]'s
+/// image folder there, so it is a mount of that folder and not a link, and a
+/// mount made over that folder is one made over this one too — which is what
+/// left the IPA without its firmware while this step bound the modem's images
+/// there.
+fn link_at() -> String {
+    let at = Path::new(VENDOR_LINK);
+    if skyward_block::mount::is_mount_point(at).unwrap_or(false) {
+        return format!("a mount of {VENDOR_FIRMWARE}/image ({})", mounted_at(at));
+    }
+    match std::fs::read_link(at) {
+        Ok(to) => format!("a link to {}", to.display()),
+        Err(_) => match std::fs::symlink_metadata(at) {
+            Ok(_) => String::from("a folder of its own"),
+            Err(_) => String::from("not there"),
+        },
+    }
+}
+
+/// The partition the phone's own table mounts the other subsystems' images
+/// from, as the phone has it now: its name, the device the table reaches it by,
+/// and where the table mounts it.
+fn partition_at(name: &str) -> String {
+    let Ok(Some(entry)) = skyward_block::fstab::partition(name) else {
+        return format!("{name}, which the phone's own table does not name");
+    };
+    let device = match skyward_block::fstab::device(&entry) {
+        Ok(device) => reached(Path::new(&device)),
+        Err(e) => format!("{e:#}"),
+    };
+    format!("{device} at {}", entry.mount_point)
+}
+
+/// A partition as the phone has it now, by the name the kernel gives it: the
+/// table reaches its partitions by links, and `sde7` is what the link leads to.
+fn reached(device: &Path) -> String {
+    std::fs::canonicalize(device).map(|p| file_name(&p)).unwrap_or_else(|_| device.display().to_string())
 }
 
 /// Start one of the programs that serve the modem its storage, and say which
@@ -1603,6 +1783,49 @@ impl Services {
         }
     }
 
+    /// Look the services up again and take the ports they answer at now.
+    ///
+    /// A subsystem that restarts registers its services again at ports of its
+    /// own, so an endpoint read before the restart names a port nothing
+    /// answers at any more. What is held is re-read rather than kept, and
+    /// what is still missing is waited for.
+    fn refresh(&mut self, needed: &[u16], budget: Duration) -> Result<String> {
+        let until = Instant::now() + budget;
+        let mut moved: Vec<String> = Vec::new();
+        loop {
+            for found in qmi::discover(&self.sock, needed, POLL * 2) {
+                match self.found.iter_mut().find(|held| held.service == found.service) {
+                    Some(held) => {
+                        if (held.ep.node, held.ep.port) != (found.ep.node, found.ep.port) {
+                            moved.push(format!("{} {}/{} -> {}/{}", name(found.service), held.ep.node, held.ep.port, found.ep.node, found.ep.port));
+                            held.ep = found.ep;
+                        }
+                    }
+                    None => self.found.push(found),
+                }
+            }
+            let missing: Vec<&str> = needed
+                .iter()
+                .filter(|want| !self.found.iter().any(|s| s.service == **want))
+                .map(|want| name(*want))
+                .collect();
+            if missing.is_empty() {
+                return Ok(if moved.is_empty() {
+                    String::from("the services are at the ports they were at")
+                } else {
+                    format!("the services moved: {}", moved.join(", "))
+                });
+            }
+            ensure!(
+                Instant::now() < until,
+                "the modem registered no {} in {} s after it restarted",
+                missing.join(", "),
+                budget.as_secs()
+            );
+            std::thread::sleep(POLL);
+        }
+    }
+
     /// Where one service is, which is not the port its id names.
     fn endpoint(&self, service: u16) -> Result<Endpoint> {
         self.found
@@ -1712,33 +1935,86 @@ struct Card {
 /// against the card by the phone's own system, and a recovery that guesses it
 /// takes tries away from the card's owner. The card in the other slot is said
 /// as it is and does not stop the call, which is bound to one card alone.
+///
+/// The cards are read until the one the call is bound to is ready, and not
+/// once: a modem this run has just started answers `initializing` for as long
+/// as its own card work takes, which the first run of this step read as the
+/// card's answer and stopped on. What the wait goes through is the card
+/// coming up; what ends it early is a state only the card's owner can change
+/// — a PIN it wants, a PUK, or a card that is blocked — and a wait that runs
+/// out says both slots and every look it took.
 fn sim(services: &Services, subscription: u32, pin: Option<&Pin>) -> Result<String> {
-    let cards = card_status(services)?;
-    ensure!(!cards.is_empty(), "the card status names no card: nothing is in the phone");
-    let said = |cards: &[Card]| cards.iter().map(|c| format!("slot {} is {} ({} tries)", c.slot, c.state, c.retries)).collect::<Vec<_>>().join("; ");
     let slot = u8::try_from(subscription).with_context(|| format!("{subscription} is not a card's slot"))?;
-    let bound: Vec<&Card> = cards.iter().filter(|c| c.slot == slot).collect();
-    ensure!(!bound.is_empty(), "{}: the call is bound to subscription {subscription}, and no card is in that slot", said(&cards));
-    if bound.iter().any(|card| card.state == "ready") {
-        return Ok(said(&cards));
-    }
-    let locked = bound[0];
-    match locked.state {
-        "pin_required" => {
-            let Some(pin) = pin else {
-                bail!(
-                    "{}: the card wants its PIN, and none is entered here — name its file with --pin-file, or unlock it in the system, then run this again",
-                    said(&cards)
-                )
-            };
-            let tries = unlock(services, locked, pin)?;
-            let after = card_status(services)?;
-            ensure!(after.iter().any(|card| card.slot == slot && card.state == "ready"), "the card took the PIN and is not ready: {}", said(&after));
-            Ok(format!("unlocked, {tries} tries left; {}", said(&after)))
+    let started = Instant::now();
+    let until = started + SIM_READY;
+    let mut looks = 0u32;
+    // What a PIN this run entered left, said with the answer: the tries are
+    // the card's own count, and they are read after the entry and not before.
+    let mut entered: Option<String> = None;
+    loop {
+        looks += 1;
+        let cards = match card_status(services) {
+            Ok(cards) => cards,
+            // A status that cannot be read says nothing of the card: a modem
+            // in the middle of its own reset answers none, and the look after
+            // it is what says whether the card is there.
+            Err(e) => {
+                let why = format!("{e:#}");
+                told(&format!("sim: {looks} the card status cannot be read yet ({why}); waited {} s", started.elapsed().as_secs()));
+                ensure!(
+                    Instant::now() < until,
+                    "the card status could not be read in {} looks over {} s, so no data call is started: {why}",
+                    looks,
+                    started.elapsed().as_secs()
+                );
+                std::thread::sleep(SIM_POLL);
+                continue;
+            }
+        };
+        let said = cards_said(&cards);
+        let bound = cards.iter().find(|card| card.slot == slot);
+        match bound {
+            Some(card) if card.state == "ready" => {
+                let unlocked = match &entered {
+                    Some(what) => format!("{what}; {said}"),
+                    None => said,
+                };
+                return Ok(format!("{unlocked}; waited {} s", started.elapsed().as_secs()));
+            }
+            Some(card) if card.state == "pin_required" => {
+                let Some(pin) = pin else {
+                    bail!(
+                        "{said}: the card wants its PIN, and none is entered here — name its file with --pin-file, or unlock it in the system, then run this again"
+                    )
+                };
+                // Offered once, and only where the card asked for it: a second
+                // entry is a second try taken from the card's owner.
+                if entered.is_none() {
+                    entered = Some(format!("unlocked, {} tries left", unlock(services, card, pin)?));
+                }
+            }
+            Some(card) if card.state == "puk_required" => {
+                bail!("{said}: the card wants its PUK, which only the system can take")
+            }
+            Some(card) if card.state == "blocked" => bail!("{said}: the card is blocked, and nothing here opens it"),
+            _ => told(&format!("sim: {looks} {said}; waited {} s", started.elapsed().as_secs())),
         }
-        "puk_required" => bail!("{}: the card wants its PUK, which only the system can take", said(&cards)),
-        other => bail!("{}: {other}", said(&cards)),
+        ensure!(
+            Instant::now() < until,
+            "the card the call is bound to (slot {subscription}) is not ready in {} looks over {} s, so no data call is started: {said}",
+            looks,
+            started.elapsed().as_secs()
+        );
+        std::thread::sleep(SIM_POLL);
     }
+}
+
+/// The cards, both slots, on one line, as UIM described them.
+fn cards_said(cards: &[Card]) -> String {
+    if cards.is_empty() {
+        return String::from("the card status names no card: nothing is in the phone");
+    }
+    cards.iter().map(|card| format!("slot {} is {} ({} tries)", card.slot, card.state, card.retries)).collect::<Vec<_>>().join("; ")
 }
 
 /// The cards, as UIM's card status describes them this time.
@@ -2002,67 +2278,253 @@ fn bind(services: &Services, subscription: u32) -> Result<String> {
 /// a wait is waiting through is the whole finding when the phone resets before
 /// the wait ends: a modem that says searching and detached is doing its own
 /// work, and a data call started ahead of that is what it asserts on.
-fn registration(services: &Services, budget: Duration) -> Result<String> {
-    let nas = services.endpoint(service::NAS)?;
-    let mut c = services.client();
-    let until = Instant::now() + budget;
-    let mut looked = 0;
+///
+/// The modem's own restart is waited through rather than counted against the
+/// budget: a modem that has just come back registers nothing for as long as
+/// its firmware takes to load its card and find the network, so the wait
+/// starts again from the restart instead of ending on the state the restart
+/// left it in. What that costs is bounded — a modem that restarts `SSR_RESTARTS`
+/// times under one wait is one nothing here can dial.
+fn registration(services: &mut Services, modem: &Modem, budget: Duration) -> Result<String> {
+    let at = instance(&modem.remoteproc).ok();
+    let mut wait = Waiting::new(budget, subsystem_state(at.as_deref()));
     loop {
-        looked += 1;
-        // What each look says, as the log line carries it, and the whole of
-        // it, which the failure names.
-        let (seen, last) = match sent(&mut c, nas, 0x0024, &[], REPLY) {
-            Ok(reply) => {
-                let body = qmi::body(&reply);
-                match said(&reply) {
-                    qmi::Outcome::Done => {
-                        let system = field(body, 0x01).unwrap_or_default();
-                        let last = serving(&system);
-                        if registered(&system) {
-                            return Ok(last);
-                        }
-                        if system.first() == Some(&3) {
-                            bail!("the network denies the modem registration, so no data call is started: {last}");
-                        }
-                        (gate(&system), last)
-                    }
-                    // The modem's service is up and its state is not yet,
-                    // which a wait goes through instead of reading as a
-                    // refusal.
-                    qmi::Outcome::Refused(Some(NOT_YET)) => {
-                        let last = String::from("not available yet");
-                        (last.clone(), last)
-                    }
-                    // A reply that carries no result TLV is the framing
-                    // failing, not the modem refusing, and the refusal it is
-                    // not is said as one. Where the reply holds a serving
-                    // system, that is what the modem says of itself and it is
-                    // read as it is: a modem saying searching and detached is
-                    // the state this wait is for, not a reason to stop.
-                    qmi::Outcome::NoResult => match field(body, 0x01) {
-                        Some(system) if serving_system(&system) => (gate(&system), serving(&system)),
-                        _ => return Err(refused("NAS GetServingSystem", &reply)),
-                    },
-                    _ => return Err(refused("NAS GetServingSystem", &reply)),
-                }
-            }
-            // A look that goes unanswered says nothing of the modem's own
-            // state, so it is waited through as well: whether the modem ever
-            // answers is what the wait as a whole says, and one silent look
-            // is not the end of it.
-            Err(e) if unanswered(&e) => {
-                let why = format!("{e:#}");
-                (why.clone(), why)
-            }
-            Err(e) => return Err(e).context("NAS GetServingSystem"),
+        wait.looked += 1;
+        // The subsystem's own state is read before anything is asked of the
+        // modem: the ports its services were at are gone with the firmware,
+        // and a look sent to one of those says nothing of the network.
+        if let Some(now) = wait.went_down(subsystem_state(at.as_deref())) {
+            wait.restart(services, at.as_deref(), &now)?;
+            continue;
+        }
+        let asked = {
+            let nas = services.endpoint(service::NAS)?;
+            let mut c = services.client();
+            ask_serving(&mut c, nas)
         };
-        told(&format!("registration: {looked} {seen}"));
-        ensure!(
-            Instant::now() < until,
-            "the modem is not registered with its packet domain attached in {} s, so no data call is started: {last}",
-            budget.as_secs()
-        );
+        let (found, seen, last) = match asked {
+            Ok(answered) => answered,
+            // A look that fails rather than goes unanswered is what a modem
+            // that restarted under it looks like: its own state is read once
+            // more before the failure is believed.
+            Err(e) => {
+                if let Some(now) = wait.went_down(subsystem_state(at.as_deref())) {
+                    wait.restart(services, at.as_deref(), &now)?;
+                    continue;
+                }
+                let said = match subsystem_state(at.as_deref()) {
+                    Some(state) if state != "running" => format!("; the modem's subsystem says {state}"),
+                    _ => String::new(),
+                };
+                return Err(e).context(format!("NAS GetServingSystem{said}"));
+            }
+        };
+        if found {
+            return Ok(format!("{last}; waited {} s, restarted {} time(s) after SSR", wait.started.elapsed().as_secs(), wait.restarts));
+        }
+        // What the line carries of the modem, the card and its radio mode, so
+        // that a wait that ends in `radio=none` says whether the modem was
+        // online at all and whether its card was ever read.
+        told(&format!(
+            "registration: {} {seen}; waited {} s, restarted {} time(s) after SSR; rf={} card={}",
+            wait.looked,
+            wait.started.elapsed().as_secs(),
+            wait.restarts,
+            operating_mode(services),
+            card_line(services)
+        ));
+        if Instant::now() >= wait.until {
+            let seen = format!("{} looks, {} restarts after SSR", wait.looked, wait.restarts);
+            return Err(anyhow!(
+                "the modem is not registered with its packet domain attached in {} s ({seen}), so no data call is started: {last}; rf={}; card={}",
+                budget.as_secs(),
+                operating_mode(services),
+                card_line(services)
+            ));
+        }
         std::thread::sleep(REGISTERING_POLL);
+    }
+}
+
+/// The wait for the modem's own registration, as it goes: how many looks it
+/// has taken, how many times the modem restarted itself under it, and the
+/// budget counted again from the last restart.
+struct Waiting {
+    budget: Duration,
+    until: Instant,
+    started: Instant,
+    looked: u32,
+    restarts: u32,
+    /// What the subsystem said of itself at the last look.
+    state: Option<String>,
+}
+
+impl Waiting {
+    fn new(budget: Duration, state: Option<String>) -> Self {
+        let started = Instant::now();
+        Self { budget, until: started + budget, started, looked: 0, restarts: 0, state }
+    }
+
+    /// Whether the modem left `running` since the last look, and what it says
+    /// now. A node that stops answering is a modem that went as well.
+    fn went_down(&mut self, now: Option<String>) -> Option<String> {
+        let went = (self.state.as_deref() == Some("running") && now.as_deref() != Some("running"))
+            .then(|| now.clone().unwrap_or_else(|| String::from("a node that cannot be read")));
+        self.state = now;
+        went
+    }
+
+    /// Start the budget again after the modem restarted itself.
+    ///
+    /// The ports its services were at are gone with the firmware, and a
+    /// subsystem that comes back comes back in low power, which registers
+    /// nothing and reads no card: both are put right here, before the wait
+    /// goes on, or the looks after it are looks at a modem that cannot answer.
+    fn restart(&mut self, services: &mut Services, at: Option<&Path>, now: &str) -> Result<()> {
+        self.restarts += 1;
+        ensure!(
+            self.restarts <= SSR_RESTARTS,
+            "the modem restarted itself {} times under one wait, the last time to {now}, and is still not registered ({} looks over {} s), so no data call is started",
+            self.restarts,
+            self.looked,
+            self.started.elapsed().as_secs()
+        );
+        told(&format!(
+            "registration: the modem went from running to {now} after {} looks; it has restarted {} time(s) under this wait, and the {} s budget starts again",
+            self.looked,
+            self.restarts,
+            self.budget.as_secs()
+        ));
+        told(&format!("registration: {}", wait_running(at, STARTING)?));
+        told(&format!("registration: {}", services.refresh(&NEEDED, SERVICES)?));
+        told(&format!(
+            "registration: {}",
+            online(services).unwrap_or_else(|e| format!("the modem could not be put online again: {e:#}"))
+        ));
+        self.until = Instant::now() + self.budget;
+        self.looked = 0;
+        self.state = subsystem_state(at);
+        Ok(())
+    }
+}
+
+/// Wait for a subsystem to say it runs again, and say how long that took.
+fn wait_running(at: Option<&Path>, budget: Duration) -> Result<String> {
+    let Some(at) = at else {
+        return Ok(String::from("the modem's own state cannot be read here, so the wait goes on without it"));
+    };
+    let started = Instant::now();
+    loop {
+        let now = subsystem_state(Some(at)).unwrap_or_else(|| String::from("a node that cannot be read"));
+        if now == "running" {
+            return Ok(format!("{} is running again after {} s", at.display(), started.elapsed().as_secs()));
+        }
+        ensure!(
+            started.elapsed() < budget,
+            "the modem never came back after it restarted: {} says {now} {} s later",
+            at.join("state").display(),
+            started.elapsed().as_secs()
+        );
+        std::thread::sleep(POLL);
+    }
+}
+
+/// What a subsystem says of itself now — `running`, `crashed`, `offline`,
+/// `stopped` — or nothing where the node cannot be read.
+///
+/// This is what a modem's own restart leaves behind: the state leaves
+/// `running` as the firmware is loaded again, and the services it registered
+/// go with it.
+fn subsystem_state(at: Option<&Path>) -> Option<String> {
+    std::fs::read_to_string(at?.join("state")).ok().map(|state| state.trim().to_string())
+}
+
+/// Ask the modem's network service what the serving system is.
+///
+/// The answer is whether it says registered and attached, what one line of the
+/// log carries of it, and the whole of what the modem said.
+fn ask_serving(c: &mut Client<'_>, nas: Endpoint) -> Result<(bool, String, String)> {
+    let reply = match sent(c, nas, 0x0024, &[], REPLY) {
+        Ok(reply) => reply,
+        // A look that goes unanswered says nothing of the modem's own state,
+        // so it is waited through as well: whether the modem ever answers is
+        // what the wait as a whole says, and one silent look is not the end
+        // of it.
+        Err(e) if unanswered(&e) => {
+            let why = format!("{e:#}");
+            return Ok((false, why.clone(), why));
+        }
+        Err(e) => return Err(e).context("NAS GetServingSystem"),
+    };
+    let body = qmi::body(&reply);
+    match said(&reply) {
+        qmi::Outcome::Done => {
+            let system = field(body, 0x01).unwrap_or_default();
+            let last = serving(&system);
+            if registered(&system) {
+                return Ok((true, last.clone(), last));
+            }
+            if system.first() == Some(&3) {
+                bail!("the network denies the modem registration, so no data call is started: {last}");
+            }
+            Ok((false, gate(&system), last))
+        }
+        // The modem's service is up and its state is not yet, which a wait
+        // goes through instead of reading as a refusal.
+        qmi::Outcome::Refused(Some(NOT_YET)) => {
+            let last = String::from("not available yet");
+            Ok((false, last.clone(), last))
+        }
+        // A reply that carries no result TLV is the framing failing, not the
+        // modem refusing, and the refusal it is not is said as one. Where the
+        // reply holds a serving system, that is what the modem says of itself
+        // and it is read as it is: a modem saying searching and detached is
+        // the state this wait is for, not a reason to stop.
+        qmi::Outcome::NoResult => match field(body, 0x01) {
+            Some(system) if serving_system(&system) => Ok((false, gate(&system), serving(&system))),
+            _ => Err(refused("NAS GetServingSystem", &reply)),
+        },
+        _ => Err(refused("NAS GetServingSystem", &reply)),
+    }
+}
+
+/// What the modem says its radio mode is, which says whether it is online at
+/// all: a modem in low power registers nothing, and one that has just come
+/// back from a restart comes back in low power.
+fn operating_mode(services: &Services) -> String {
+    let dms = match services.endpoint(service::DMS) {
+        Ok(dms) => dms,
+        Err(e) => return format!("unreadable ({e:#})"),
+    };
+    let mut c = services.client();
+    match sent(&mut c, dms, 0x002d, &[], REPLY) {
+        Ok(reply) if said(&reply) == qmi::Outcome::Done => match field(qmi::body(&reply), 0x01).and_then(|mode| mode.first().copied()) {
+            Some(mode) => mode_name(mode).to_string(),
+            None => String::from("unnamed"),
+        },
+        Ok(reply) => format!("refused ({})", qmi::verdict(&reply)),
+        Err(e) => format!("unreadable ({e:#})"),
+    }
+}
+
+/// The radio mode a modem reports, as DMS names it.
+fn mode_name(mode: u8) -> &'static str {
+    match mode {
+        0 => "online",
+        1 => "low power",
+        2 => "factory test",
+        3 => "offline",
+        4 => "resetting",
+        5 => "shutting down",
+        _ => "unnamed",
+    }
+}
+
+/// What the cards say of themselves, on one line, for a failure that needs it.
+fn card_line(services: &Services) -> String {
+    match card_status(services) {
+        Ok(cards) => cards_said(&cards),
+        Err(e) => format!("unreadable ({e:#})"),
     }
 }
 
@@ -2553,6 +3015,45 @@ fn programme(ipa: &str) -> Result<String> {
     ))
 }
 
+/// Write the two catch-all rules the downlink needs into the IPA's own filter
+/// table, one per address family, and say what the driver answered.
+///
+/// The filter table is the one of the IPA's three that the kernel never
+/// writes. The headers and the default WAN routing table are made when the
+/// data path is programmed, but the rule that hands a downlink packet into
+/// that routing table at all is IPACM's on a phone with its own system
+/// running, and a recovery has no IPACM. So the two rules are sent from here,
+/// on the pipe the modem's own producer client is given, and the routing
+/// table they name is looked up before a rule is sent: a run whose tables
+/// were never made ends there rather than pointing a rule at nothing.
+///
+/// Nothing of the kernel's is touched: no header, no routing table, and no
+/// module. The only thing added is a rule of this run's own.
+fn flt() -> Result<String> {
+    // The reading taken before the rules go in is dumped from under debugfs,
+    // which the bring-up above mounts; a run that stopped before that step
+    // would otherwise have no table to read back.
+    let _ = mount_debugfs();
+    ipa::install(ipa::flt_ep())
+}
+
+/// Only write those two rules, for a phone whose call is already up: it asks
+/// the modem nothing, starts nothing, and takes nothing away.
+///
+/// This is what a run that lost its downlink is retried with, so that the
+/// call it rides on is not dialed again to find out whether the rules are
+/// what it was missing. `ep` is the client whose pipe they are installed on,
+/// which is the one thing here a device has to answer.
+pub fn flt_only(ep: u32) -> Result<()> {
+    let _ = mount_debugfs();
+    let done = ipa::install(ep);
+    match &done {
+        Ok(said) => told(&format!("ipa-flt: {said}")),
+        Err(e) => told(&format!("ipa-flt: FAILED: {e:#}")),
+    }
+    done.map(|_| ())
+}
+
 /// Say what the driver's own counters hold and what the kernel said of the
 /// modem's handshake with it, which are the two readings a call that carries
 /// nothing is judged by.
@@ -2688,6 +3189,34 @@ mod tests {
         assert!(!registered(&[5, 0, 1, 4, 1, 8]), "roaming is not the state the call is gated on");
         assert!(!registered(&[1, 0]), "a serving system too short to say it is not a yes");
         assert!(!registered(&[]), "no serving system is not a yes either");
+    }
+
+    #[test]
+    fn a_card_status_is_said_of_both_slots_on_one_line() {
+        let cards = [
+            Card { slot: 1, state: "initializing", retries: 0, universal: false },
+            Card { slot: 2, state: "ready", retries: 3, universal: true },
+        ];
+        assert_eq!(cards_said(&cards), "slot 1 is initializing (0 tries); slot 2 is ready (3 tries)");
+        assert_eq!(cards_said(&[]), "the card status names no card: nothing is in the phone");
+    }
+
+    #[test]
+    fn a_modem_that_leaves_running_under_the_wait_is_one_that_restarted() {
+        let mut wait = Waiting::new(REGISTERING, Some(String::from("running")));
+        assert!(wait.went_down(Some(String::from("running"))).is_none(), "a modem still running has not restarted");
+        assert_eq!(wait.went_down(Some(String::from("crashed"))).as_deref(), Some("crashed"));
+        assert!(wait.went_down(Some(String::from("crashed"))).is_none(), "the same state twice is one restart, not two");
+        assert!(wait.went_down(Some(String::from("running"))).is_none(), "coming back is not a restart");
+        assert_eq!(wait.went_down(None).as_deref(), Some("a node that cannot be read"), "a node that stops answering went too");
+    }
+
+    #[test]
+    fn the_radio_mode_a_modem_reports_is_named() {
+        assert_eq!(mode_name(0), "online");
+        assert_eq!(mode_name(1), "low power");
+        assert_eq!(mode_name(3), "offline");
+        assert_eq!(mode_name(9), "unnamed", "a mode this phone's modem does not use is said as it is");
     }
 
     #[test]

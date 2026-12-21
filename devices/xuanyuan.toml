@@ -105,6 +105,12 @@ remoteproc = "4080000.remoteproc-mss"
 firmware_partition = "modemfirmware_a"
 firmware_path = "image"
 firmware_mount = "/vendor/modem_firmware"
+# The partition above is the modem's alone: 53 images of its own and no
+# `ipa_fws` among them. The IPA's firmware, and the DSPs', are on the modem
+# partition, which the phone mounts at /vendor/firmware_mnt and whose image
+# folder its ueventd searches through /vendor/firmware. The recovery's own
+# init mounts that one, and this is what mounts it where it has not.
+vendor_firmware_partition = "modem"
 storage = "/vendor/bin/rmt_storage"
 tftp = "/vendor/bin/tftp_server"
 libraries = ["/system/lib64", "/vendor/lib64"]
@@ -136,6 +142,18 @@ server = "https://update.miui.com/updates/miotaV3.php"
 version = "OS4.0.5.0.XOACNXM"
 package = "https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com/OS4.0.5.0.XOACNXM/xuanyuan-ota_full-OS4.0.5.0.XOACNXM-user-17.0-20e202bc2b.zip"
 recovery = "78274cfc2597115e19482348147f97372ca0f56f730202b0d20ff15609afe207"
+
+# What the charger takes from the port, which a recovery leaves where its
+# driver starts it: the 100 mA of a standard downstream port, since Android
+# raises it from its health service and the phone maker's own charging
+# programs, neither of which a recovery runs. The charger's whole stack is
+# loaded here and reports itself charging while the phone takes in a quarter
+# of an ampere and its charge counts down; it is the limit that is low, not
+# the driver that is missing. 900 mA is what a port of the phone's own
+# charger offers, and what its own init votes through the PMIC's folder while
+# its system is up.
+[charging]
+input_current_limit = 900000
 
 # qcom-hv-haptics (qcom,hv-haptics in its dtbo), whose driver says the
 # motor's resonant frequency as the 17 Ultra's does; the click is made from

@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 mod backup;
 #[cfg(target_os = "android")]
 mod cellular;
+#[cfg(any(target_os = "android", test))]
+mod charging;
 #[cfg(target_os = "android")]
 mod decrypt;
 #[cfg(target_os = "android")]
@@ -212,6 +214,15 @@ enum Cmd {
         /// the routes through them. It starts nothing and changes nothing.
         #[arg(long, conflicts_with_all = ["probe", "dial"])]
         status: bool,
+        /// Only write the two rules the downlink needs into the IPA's own
+        /// filter table, for a phone whose call is already up. It asks the
+        /// modem nothing, starts nothing and takes nothing away.
+        #[arg(long, conflicts_with_all = ["probe", "dial", "status"])]
+        flt_only: bool,
+        /// The IPA client whose pipe those rules are installed on, where the
+        /// default one is not the pipe this phone's downlink arrives on.
+        #[arg(long, value_name = "CLIENT")]
+        flt_ep: Option<u32>,
         /// The APN to dial with, where the card's own is not to be read from
         /// the modem.
         #[arg(long)]
@@ -224,6 +235,26 @@ enum Cmd {
         /// in every program's `ps` and in every shell's history.
         #[arg(long, value_name = "PATH")]
         pin_file: Option<PathBuf>,
+    },
+    /// Raise the current the charger takes from the port, which a recovery
+    /// leaves at the floor its driver starts from, and say what the supplies
+    /// read before and after it; or say what they hold now, writing nothing.
+    #[cfg(target_os = "android")]
+    Charge {
+        #[arg(long, default_value = "/skyward/device.toml")]
+        config: String,
+        /// The current to ask for, in µA, where the configuration's own is
+        /// not the one wanted.
+        #[arg(long, value_name = "UA")]
+        want: Option<u64>,
+        /// Only say what the supplies and the PMIC's own folder hold now,
+        /// writing nothing and mounting nothing.
+        #[arg(long, conflicts_with_all = ["want", "release"])]
+        report: bool,
+        /// Take back a vote made through the PMIC's own folder, which the
+        /// driver holds the input current at until it is taken back.
+        #[arg(long, conflicts_with = "want")]
+        release: bool,
     },
     /// Save what the panel shows, as raw RGBA files cap-000.rgba onwards.
     #[cfg(target_os = "android")]
@@ -397,7 +428,7 @@ fn main() -> Result<()> {
             haptics::probe(&haptics, position, ticks)
         }
         #[cfg(target_os = "android")]
-        Cmd::Cellular { config, probe, dial, status, apn, subscription, pin_file } => {
+        Cmd::Cellular { config, probe, dial, status, flt_only, flt_ep, apn, subscription, pin_file } => {
             let device = DeviceConfig::load(&config)?;
             let modem = device.modem.as_ref().context("the configuration describes no modem")?;
             // The link whose carrier decides who holds the resolver: while a
@@ -405,15 +436,36 @@ fn main() -> Result<()> {
             let wifi = device.wlan.as_ref().map(|wlan| wlan.interface.as_str());
             if status {
                 cellular::status(modem)
+            } else if flt_only {
+                cellular::flt_only(flt_ep.unwrap_or_else(skyward_net::ipa::flt_ep))
             } else if dial {
                 cellular::dial(modem, wifi, apn.as_deref(), subscription, pin_file.as_deref())
             } else if probe {
                 cellular::probe(modem)
             } else {
                 Err(anyhow!(
-                    "say --probe to bring the modem up, --dial to bring it up and dial, or --status to say what the data path holds"
+                    "say --probe to bring the modem up, --dial to bring it up and dial, --flt-only to write the \
+                     downlink rules for a call that is already up, or --status to say what the data path holds"
                 ))
             }
+        }
+        #[cfg(target_os = "android")]
+        Cmd::Charge { config, want, report, release } => {
+            // Neither of these reads the configuration: a phone whose charger
+            // is to be looked at or let go of needs nothing of its own said.
+            if report {
+                return charging::report();
+            }
+            if release {
+                println!("{}", charging::release()?);
+                return Ok(());
+            }
+            let want = match want.or(DeviceConfig::load(&config)?.charging.map(|c| c.input_current_limit)) {
+                Some(want) => want,
+                None => return Err(anyhow!("the configuration names no current to raise; say --want <µA>")),
+            };
+            println!("{}", charging::raise_and_report(want)?);
+            Ok(())
         }
         #[cfg(target_os = "android")]
         Cmd::Capture { out, count, interval, card } => {
@@ -630,7 +682,9 @@ fn load_modules(cfg: &DeviceConfig, names: &[String]) -> Result<Vec<PathBuf>> {
 /// names, only those this phone's build of the hardware runs are started.
 /// The programs that use the phone's keys come after them, as `found`
 /// among the phone's partitions: where what the partitions say could not
-/// be made out, the phone's devices are up before that is said.
+/// be made out, the phone's devices are up before that is said. The current
+/// the charger takes from the port is raised at the end of it, since no
+/// program of a recovery raises it.
 #[cfg(target_os = "android")]
 fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Found>) -> Result<()> {
     let nodes = skyward_sys::ueventd::apply()?;
@@ -717,6 +771,12 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         skyward_sys::kmsg(&format!("for the phone's keys: {}", line.replace("\n  ", ", ")))?;
     }
     keys::start(&steps, &module_folders(cfg)?)?;
+    // The charger's driver keeps the current the port gives at the floor it
+    // starts from, and the programs Android raises it with run in no
+    // recovery: without this the phone charges at a quarter of an ampere.
+    // The recovery works on whatever current it is given, so the raise is
+    // said to the kernel log and never holds up the rest.
+    charging::start(cfg.charging.as_ref());
     agree_on_the_notes_key(&registering)
 }
 
