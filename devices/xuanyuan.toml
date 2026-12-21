@@ -63,9 +63,13 @@ user = "root"
 groups = ["root", "system", "wakelock", "graphics"]
 
 # WLAN: the peach node in the device tree, which either of the two Peach
-# drivers the phone's own modules.load lists and its modules.blocklist
-# leaves may drive, by the chip's revision; the phone loads both, and so do
-# these. Their cfg80211 asks for rfkill, one of the kernel's own modules in
+# drivers the phone's own modules.load lists may drive, by the chip's
+# revision. This phone's chip enumerates as version 0x2, and the driver
+# built for version 0x1 refuses itself — "Driver built for chip ver 0x1,
+# enumerated ver 0x2, reject unsupported driver" — after which WLAN takes
+# the first module's failure as fatal and gives up on the whole stack. So
+# only the 0x2 driver is loaded, though the phone itself loads both. Its
+# cfg80211 asks for rfkill, one of the kernel's own modules in
 # system_dlkm, as the 17 Ultra's does. Its recovery covers the vendor
 # partition's firmware folder with the modem's, as the 13 Ultra's does, so
 # the settings and the MAC address are given to the loader again, under

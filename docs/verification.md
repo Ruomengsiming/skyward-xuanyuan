@@ -85,6 +85,24 @@ cargo ndk -t arm64-v8a --platform 30 clippy --locked --workspace --all-targets -
 > 早期一次误报：脚本把 `adb` 的 `Permission denied` 误读成"0 模块"，实际是权限不足，模块都在。
 > 结论以设备实际输出为准。
 
+另外三项真机结论：
+
+- **隐藏网络能自动连上，但第一次扫描会撞上还在跑的普通扫描。** `wlan` 的 `SCAN` 撞上
+  `FAIL-BUSY` 时结果被丢弃，隐藏 AP 不在结果里（无 ssid 的扫描结果里本来就没有它），此后
+  不再有 ssid-scan，必须进一次 WLAN 页才会再扫。修法是 `pending: bool`：`SCAN` 失败置位，
+  `read_scan` 末尾若 `pending && !named.is_empty()` 就补发一次。修后真机全程无人操作：
+  `[21.263] joined ImmortalWrt, which is kept`、`[25.366] wlan0 has 192.168.18.141`、
+  `[25.524] reaches the internet`。
+- **模块「消失」的真因是 `remove` 标记，不是脚本删的。** 那 3 个模块此前都带 `remove=YES`，
+  启动进 Android 时 `ksud` 按标记真删（标准行为）。当时的「0 个模块」来自非 root shell：
+  `[ -d ]` 遇 `Permission denied` 返回 false，被误读成目录不存在。判定目录存在性要用 root
+  （recovery 下 adb 即 root）。
+- **安全元件三项模块 + `[[owners]]` 已在真机验证。** recovery 加载 `stm_st54se_gpio` 与
+  `stm_nfc_i2c`、并把 `/dev/st54spi_gpio` 配成 `system:system 0o660` 之后，
+  `omapi: eSE1 is connected (init)` 出现，`weaver` 读到 `128 slots`、`keys 16 bytes`，
+  `/data` 的 DE 挂上（`/dev/block/dm-9 holds f2fs at /data`）。少这两项时 `secure_element`
+  start 被拒 `error 1`、`weaver` 回 `DEAD_OBJECT`，user 0 的 CE 打不开。
+
 ## 6. CI 实跑（本次推送）
 
 推送 `52b649c` 后，GitHub Actions run `50300102435` 全部 job 绿：
