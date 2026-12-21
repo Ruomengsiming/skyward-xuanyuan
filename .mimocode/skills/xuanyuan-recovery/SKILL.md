@@ -51,9 +51,13 @@ directory the real mount later hides — the shadow write. So:
 - Anything in `/tmp` is gone when the phone resets, and the phone does reset.
   Write every step to `/dev/kmsg` as well, so the trail survives.
 
-## `su` on the Android side is not root by default
+## `su -c` is uid=1000 only when the manager's ADB root is off
 
-KernelSU's `su -c <cmd>` answers uid=1000 (system), not uid 0; `su 0 <cmd>` is the root one.
+`su -c <cmd>` answering uid=1000 (system) is not a property of KernelSU's `su`: it is what the
+shell answers when the manager's **ADB root** option is off, which is how one phone here was
+used. With that option on, `su -c` comes back as root. `id` is the check either way, and
+`su 0 <cmd>` selects root explicitly.
+
 Through `su 0`, `cp` and `chmod` can still fail on `setgroups` while `id` looks right, so read
 data by copying it where a plain adb can pull it, or unpack the image on the host.
 
