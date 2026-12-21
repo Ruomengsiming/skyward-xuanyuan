@@ -179,3 +179,76 @@ recovery 同时携带 Magisk（Stable + Alpha）与 SukiSU 两套工具链，但
   完全还原，尚未用真机做「安装 → 重启 → 确认生效 → 移除 → 确认还原」。真机已核对的是 recovery
   页面行为与模块/互斥状态（[verification.md](verification.md#5-真机验证build-5)），不是 `init_boot`
   被改写后的系统侧表现（见 [verification.md](verification.md#尚未验证的部分)）。
+
+---
+
+## 9. 手工 LKM 支线：为什么 stock 内核上不可行
+
+这一节不描述功能，只留结论：在 stock 内核上加一个**手工构建**的 `kernelsu.ko` 走不通，
+要让 SukiSU 以 LKM 方式运行，只能重编带 `CONFIG_KSU=y` 的内核。本分支用的预烘焙镜像来自
+官方 App 的 stock 兼容版（见 §2.2），与这里的手工构建无关。
+
+### 9.1 失败点在符号解析，不在构建
+
+`kernelsu.ko` 需要的 SELinux / LSM / audit 内部符号，stock 内核里**存在但没有导出**——
+约 35 个，含 `policydb_read`、`avc_has_perm`、`cap_capable`、`change_pid`、`audit_log_*`、
+`sidtab_*`、`avtab_*`、`ebitmap_*`、`mls_*`、`cond_compute_av`、`security_*`、`uts_sem`。
+在 `security/selinux/`、`security/`、`kernel/` 里 `grep EXPORT_SYMBOL` 全部没有，而内核补丁
+（`CONFIG_KSU=y`）加的正是这些导出。于是 `insmod` 在**符号解析阶段**就被干净拒绝，每个符号
+一条：
+
+```
+kernelsu: Unknown symbol policydb_read (err -2)
+```
+
+模块**到不了** `mod_sysfs_setup`，所以「崩溃在 sysfs 注册阶段」这类解释不成立。
+
+构建管线已被对照实验排除：同工具链、同 `module.h` 布局的最小空模块能加载
+（`triv 12288 0 - Live`），recovery 里数百个厂商模块也全部 `Live`；设备 BTF 里
+`struct module` 的 `btf_data@1328`、`source_list@1432`、`target_list@1448` 与我们编出的模块
+一致。**失败点是符号，不是布局。**
+
+### 9.2 `kptr_restrict=2` 会把符号地址读成 0
+
+设备默认 `kptr_restrict=2`。recovery 里 adbd 是 uid 0、`u:r:su:s0`，但 su 域没有
+`CAP_SYSLOG`，`/proc/kallsyms` 全被读成 0（`0000000000000000 T _text`）。把未定义符号绑到
+地址 0 的模块，`module_init` 一跳就死。recovery 的 root 有完整 caps
+（`CapEff=000001ffffffffff`），恢复只需一句：
+
+```sh
+echo 0 > /proc/sys/kernel/kptr_restrict
+```
+
+之后 `_text` 才是真实地址。KASLR 开着，所以**任何依赖 kallsyms 的步骤都必须每次开机现场
+重做**；拿上一次 boot 的地址去补，结果是 `Exec format error`（ADR 溢出）。
+
+### 9.3 绕 CRC 是清空 `__versions`，不是删段
+
+`module_layout` 的 CRC 对不上时（设备与 kdir 各一个值），正确做法是**保留 `__versions` 段、
+把段内容整段清零**：`check_version` 在段里找不到同名符号时走「no symbol version → 警告 +
+放行」。**不要 `--remove-section`**——那会毁掉 ELF 结构，加载时报 `ENOEXEC` 且没有任何日志，
+看起来像另一个问题。
+
+CRC 差异本身来自 BTF/pahole 一类的构建配置差异，不是结构体布局差异；把它当作「ABI 不一致」
+的证据是误判。
+
+### 9.4 `ksud boot-patch`
+
+官方 `ksud` 可以自己补 `init_boot`，不必开 App：
+
+```sh
+ksud boot-patch -b stock_init_boot.img -m android15-6.6_kernelsu.ko \
+    --kmi android15-6.6 -o <输出目录> --out-name sukisu_patched_boot.img
+```
+
+`-o` 是**输出目录**（不是文件名），必须配 `--out-name`。产出 8388608 字节，v4 头，
+ramdisk 3146965 字节，内嵌模块的 vermagic 与官方预编译一致。
+
+### 9.5 结论
+
+- stock 内核 + 手工构建的 `kernelsu.ko` **不可行**：符号解析就被拒，与 CRC、结构体布局、
+  KASLR 都无关。
+- 要 LKM，只能**重编带 `CONFIG_KSU=y` 的内核**，或改用不依赖这些未导出符号的 stock 兼容
+  构建。
+- 本分支取后者：官方 App 的 stock 兼容 `kernelsu.ko`（487424 字节）能加载，预烘焙镜像由它
+  产出；手工 526152 字节版在符号解析被拒，已弃用。

@@ -90,6 +90,23 @@
 - 双卡适配（subscription 切换、两槽分别拨号、APN 按卡区分）排在 UI 之后。
 - 注意：当前蜂窝验证以 **SIM1** 为准，`--subscription` 默认 1。
 
+### P5 支线：KSU / Magisk（与上面并行，不是主进度）
+
+P1–P4 是主线。root 这条支线（[magisk.md](magisk.md)、[sukisu.md](sukisu.md)）同期在推进，
+**与主线并行**，改它不影响蜂窝与充电的结论，也不要拿它覆盖上面的状态。真机上当前 root 由
+SukiSU 的预烘焙镜像提供：`/data/adb/ksu` 在、`/data/adb/magisk` 无，互斥完好
+（见 [verification.md](verification.md#5-真机验证build-5)）。手工 LKM 那条路为什么走不通，
+结论记在 [sukisu.md](sukisu.md#9-手工-lkm-支线为什么-stock-内核上不可行)。
+
+两条已知问题：
+
+- **更新检查：匿名 403，带 token 200。** `api.github.com` 的 `releases/latest` 从本机出口
+  匿名请求被拒（`SukiSU-Nova` 与 `topjohnwu/Magisk` 都一样），带 token 才是 200。代码不是
+  bug；差别只在产物：CI 的镜像匿名，本机 `_andrel_token.sh` 的镜像带 token。
+- **fork 的 `v0.6.2` release 停在 `bedecf2`（早期 KernelSU 版）。** 所以即使过了 403，
+  「检查更新」拿到的也不是当前这个 Magisk + SukiSU 版；要新镜像只能本地重新构建，不要指望
+  release 通道。
+
 ---
 
 ## 四、验证方法

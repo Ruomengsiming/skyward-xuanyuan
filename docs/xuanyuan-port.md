@@ -43,11 +43,20 @@
 
 ## 3. 与上游配置的差异
 
-`devices/xuanyuan.toml` 只改了一处：`[stock]` 段从上游的 `OS3.0.314.0.WOACNXM` 更新到
-`OS4.0.5.0.XOACNXM`——版本号、原厂全量更新包地址、以及该包里 recovery 分区的 SHA-256。
-打包器要用这份原厂镜像作为基底，版本不对会拒绝或产出与设备不匹配的镜像。
+`devices/xuanyuan.toml` 改了七处，都是在这台设备上量出来、不写进文件就会丢的事实：
 
-其余（屏幕、模块来源、触摸、开机后脚本等）沿用上游。
+| 段 | 改了什么 |
+| --- | --- |
+| `[stock]` | 从上游的 `OS3.0.314.0.WOACNXM` 更新到 `OS4.0.5.0.XOACNXM`——版本号、原厂全量更新包地址、以及该包里 recovery 分区的 SHA-256。打包器要用这份原厂镜像作为基底，版本不对会拒绝或产出与设备不匹配的镜像 |
+| `[modules].load` | 新增 `stm_st54se_gpio`、`stm_nfc_i2c`（安全元件）；`synaptics_tcm2`（触摸）上游已有。少了这两个模块，user 0 的 CE 打不开，见 [SKILL.md](../.mimocode/skills/xuanyuan-recovery/SKILL.md) |
+| `[[owners]]` | `/dev/st54spi_gpio` 交给 `system:system 0o660`——安全元件的服务以 system 运行，而节点默认是 root 独占 |
+| `[wlan]` | 只加载 `qca_cld3_peach_v2`：本机芯片枚举为 ver 0x2，ver 0x1 的驱动会自己拒绝并让 WLAN 整体放弃。`firmware` 里两个 Peach 目录的配置与 MAC 都给出，因为加载器按各驱动自己的名字要 |
+| `[modem]` | 新增：remoteproc 名（`4080000.remoteproc-mss`）、固件分区（`modemfirmware_a`）、`rmt_storage` / `tftp_server`、要加载的 rmnet 模块 |
+| `[charging]` | 新增：`input_current_limit = 900000`（recovery 里端口起始只给 100 mA） |
+| `[haptics]` | 新增：共振频率节点与两档强度 |
+
+其余（屏幕、触摸段本身、开机后脚本等）沿用上游。每一段在文件里都有行内注释写「为什么」，
+改配置时先读注释，不要凭参数名猜。
 
 ## 4. 先备份，再刷机
 

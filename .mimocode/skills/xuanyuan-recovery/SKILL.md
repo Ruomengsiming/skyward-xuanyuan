@@ -51,6 +51,12 @@ directory the real mount later hides — the shadow write. So:
 - Anything in `/tmp` is gone when the phone resets, and the phone does reset.
   Write every step to `/dev/kmsg` as well, so the trail survives.
 
+## `su` on the Android side is not root by default
+
+KernelSU's `su -c <cmd>` answers uid=1000 (system), not uid 0; `su 0 <cmd>` is the root one.
+Through `su 0`, `cp` and `chmod` can still fail on `setgroups` while `id` looks right, so read
+data by copying it where a plain adb can pull it, or unpack the image on the host.
+
 ## Reading the kernel's state files
 
 `/sys/kernel/debug` is **not mounted** in the recovery. Mount it before reading
@@ -146,6 +152,52 @@ is 0 too, so nothing arrives to be dropped). `wan_rx` is also a poor judge on
 this phone — it stays 0 on a working Android bearer as well. Judge the downlink
 by the interface's own receive counters.
 
+## WLAN
+
+The phone's own `modules.load` lists two Peach drivers and its `modules.blocklist` leaves both
+in, but a recovery can only load one of them: the chip on this phone enumerates as version
+0x2, and the driver built for version 0x1 refuses itself —
+
+```
+cnss: Driver built for chip ver 0x1, enumerated ver 0x2, reject unsupported driver
+```
+
+— after which WLAN takes the first module's failure as fatal and gives up on the whole stack,
+so loading both loses the one that would have worked. Load `qca_cld3_peach_v2` only, with
+`rfkill` ahead of it because its `cfg80211` asks for it. `devices/xuanyuan.toml` has it that
+way.
+
+A hidden network appears in a scan's results only if that scan named its SSID (`SCAN ssid
+<hex>`); a plain scan does not return it, and the comment that once said the results come out
+the same either way was wrong. So the scan has to be asked again by name — and the first scan
+after the WLAN comes on races the supplicant's own start: it answers `FAIL-BUSY`, the result is
+dropped, and nothing asks again until the page is opened. `wlan.rs` keeps a `pending` flag for
+this: a `SCAN` that fails busy sets it, and `read_scan` sends the scan again once the name list
+has arrived. Without it a phone with a saved hidden network joins only after someone opens the
+WLAN page.
+
+## Decryption and the secure element
+
+`/data` stays closed until the element the keys come from is up, and that is a module question,
+not a service one. The element here is ST's ST54L: `stm_st54se_gpio` makes `/dev/st54spi_gpio`
+and `stm_nfc_i2c` brings up the other half, and the phone's own init loads both. A recovery must
+too, and the node has to be handed to the element's service as that service runs:
+
+```
+[[owners]]
+user = "system"
+group = "system"
+mode = 0o660
+paths = ["/dev/st54spi_gpio"]
+```
+
+Without them the failure reads like a key problem: the node is absent, so `secure_element` start
+is refused with `error 1`, `weaver` answers `DEAD_OBJECT` (1), the PIN cannot be checked, and
+user 0's CE never opens. With them: `omapi: eSE1 is connected (init)`, `weaver` reports 128
+slots of 16-byte keys and values, and `/data` comes up (`/dev/block/dm-9 holds f2fs at /data`).
+The services were never the problem — keymint (HAL3, level 1), gatekeeper, weaver and boot were
+ready throughout.
+
 ## Charging
 
 No driver is missing. The kernel's charger driver keeps the power supply
@@ -229,9 +281,11 @@ It resets, and the trail is not in `/sys/fs/pstore`, which is empty.
   hashes the same as the file just built, and a repack lists the same entries.
   `skyward-pack list` prints `mode uid:gid size path`, so match on the fourth
   field.
-- Flash `recovery_a` only. This phone has its own recovery partition, so
-  nothing has to change slots; `fastboot flash recovery_a` is enough, and
-  `set_active` is not part of this phone's routine.
+- Flash **both slots** — `fastboot flash recovery_a <img>` and
+  `fastboot flash recovery_b <img>`. This phone has its own recovery
+  partition, so no slot has to be selected and `set_active` is not part of
+  the routine; both are written so that a slot switch (an OTA, a failed
+  boot) still lands in the recovery that was built.
 - **After every session on the phone, boot it back to Android.** Do not leave it
   in recovery or in fastboot.
 - `fastboot` prints `Fetching super ... unknown command` before every flash.
