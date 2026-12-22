@@ -3023,9 +3023,10 @@ fn programme(ipa: &str) -> Result<String> {
 /// data path is programmed, but the rule that hands a downlink packet into
 /// that routing table at all is IPACM's on a phone with its own system
 /// running, and a recovery has no IPACM. So the two rules are sent from here,
-/// on the pipe the modem's own producer client is given, and the routing
-/// table they name is looked up before a rule is sent: a run whose tables
-/// were never made ends there rather than pointing a rule at nothing.
+/// on the pipe the downlink arrives by — the client holding that pipe is
+/// looked for rather than written down — and the routing table they name is
+/// looked up before a rule is sent: a run whose tables were never made ends
+/// there rather than pointing a rule at nothing.
 ///
 /// Nothing of the kernel's is touched: no header, no routing table, and no
 /// module. The only thing added is a rule of this run's own.
@@ -3043,8 +3044,9 @@ fn flt() -> Result<String> {
 /// This is what a run that lost its downlink is retried with, so that the
 /// call it rides on is not dialed again to find out whether the rules are
 /// what it was missing. `ep` is the client whose pipe they are installed on,
-/// which is the one thing here a device has to answer.
-pub fn flt_only(ep: u32) -> Result<()> {
+/// where a run names one of its own; without one the client holding the
+/// downlink's pipe is looked for.
+pub fn flt_only(ep: Option<u32>) -> Result<()> {
     let _ = mount_debugfs();
     let done = ipa::install(ep);
     match &done {

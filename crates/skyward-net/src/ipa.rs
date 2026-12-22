@@ -69,26 +69,106 @@ pub const APPS_WAN_PROD: u32 = 34;
 pub const APPS_WAN_CONS: u32 = 35;
 pub const Q6_WAN_PROD: u32 = 52;
 
-/// The client whose pipe the rules are installed on.
+/// The pipe the modem's downlink arrives on.
 ///
 /// The routing table the rules name is the one whose own rules end at
-/// `APPS_WAN_CONS`, so the rules belong on the pipe the downlink arrives on
+/// `APPS_WAN_CONS`, so the rules belong on the pipe the downlink arrives by
 /// and not on the one the uplink leaves by: a catch-all on the uplink's pipe
-/// would send every packet the apps send back to the apps. The modem is the
-/// one that sends the downlink, and `Q6_WAN_PROD` is the modem's own
-/// producer pipe, so that is where they go. The uplink's own filter rules
-/// are the kernel's, installed on `APPS_WAN_PROD` (`rmnet_ipa.c`), which is
-/// how the two are known to be different tables.
+/// would send every packet the apps send back to the apps.
+///
+/// This is a pipe and not a client, because the client's number is the
+/// driver's own and the downlink's is not one of the three the header names.
+/// A rule put on the uplink's client was refused by the driver on the phone
+/// this was learned on (`ep not connected`), so the two are different tables
+/// and only one of them is where the downlink can be filtered.
+pub const DOWNLINK_PIPE: i32 = 10;
+
+/// The highest client number the probe asks the driver about.
+const CLIENT_CANDIDATES: u32 = 63;
+
+/// Where the rules go when no client holds the downlink's pipe.
+///
+/// It is the uplink's client, which is where the rules went before the
+/// downlink's was looked for: a run that cannot find its pipe still installs
+/// something rather than stopping, and says which one it used.
 pub const FLT_EP_DEFAULT: u32 = Q6_WAN_PROD;
 
-/// The client to install on, where a run names one of its own: the pipe a
-/// rule belongs on is the one thing here that cannot be settled from this
-/// side, so a run can try the other without being rebuilt.
-pub fn flt_ep() -> u32 {
+/// The client a run names of its own, if it names one.
+///
+/// A run can name one because the pipe a rule belongs on is the one thing
+/// here that a device has to answer, and a run may know better than the
+/// probe. Naming one skips the probe altogether.
+pub fn flt_ep() -> Option<u32> {
     std::env::var("SKYWARD_IPA_FLT_EP")
         .ok()
         .and_then(|named| named.trim().parse().ok())
-        .unwrap_or(FLT_EP_DEFAULT)
+}
+
+/// Which client holds the downlink's pipe, out of the clients that answered
+/// with a pipe at all.
+///
+/// Pure, so that the choice can be tested without a driver behind it: what a
+/// driver answers is a list of pairs, and the answer here is the one pair
+/// whose pipe is the downlink's.
+fn downlink_client(found: &[(u32, i32)]) -> Option<u32> {
+    found.iter().find(|(_, pipe)| *pipe == DOWNLINK_PIPE).map(|(client, _)| *client)
+}
+
+/// Ask the driver for the pipe of every candidate client, and write the ones
+/// that hold one to the log in one line.
+///
+/// Most numbers answer with no pipe at all, which is not a failure: the
+/// driver refuses the ones it has no client for, and only the ones it has are
+/// of any interest here.
+fn probe_clients(ipa: &Ipa) -> Vec<(u32, i32)> {
+    let mut found = Vec::new();
+    let mut said = Vec::new();
+    for candidate in 0..=CLIENT_CANDIDATES {
+        let pipe = ipa.pipe_of(candidate).unwrap_or(-1);
+        if pipe >= 0 {
+            found.push((candidate, pipe));
+            said.push(format!("{candidate}:{pipe}"));
+        }
+    }
+    let line = if said.is_empty() {
+        String::from("clients that hold a pipe: none")
+    } else {
+        format!("clients that hold a pipe (client:pipe): {}", said.join(" "))
+    };
+    log(&line);
+    found
+}
+
+/// The client the rules are installed on, and the pipe it holds.
+///
+/// The pipe comes back with the client because the dump names endpoints by
+/// pipe and the rule is installed by client, so a run that says where its own
+/// rules ended up needs both.
+///
+/// A run that names one is obeyed as it is. Otherwise the client holding the
+/// downlink's pipe is looked for, and where none holds it the rules fall back
+/// to `FLT_EP_DEFAULT` with the fallback said plainly, rather than being
+/// taken as found.
+fn resolve_client(ipa: &Ipa, named: Option<u32>) -> (u32, i32) {
+    if let Some(asked) = named {
+        let pipe = ipa.pipe_of(asked).unwrap_or(-1);
+        log(&format!("client {asked} ({}) is named by the run, so no pipe is looked for; it holds pipe {pipe}", client(asked)));
+        return (asked, pipe);
+    }
+    match downlink_client(&probe_clients(ipa)) {
+        Some(holder) => {
+            log(&format!("the downlink's pipe {DOWNLINK_PIPE} is held by client {holder} ({})", client(holder)));
+            (holder, DOWNLINK_PIPE)
+        }
+        None => {
+            let pipe = ipa.pipe_of(FLT_EP_DEFAULT).unwrap_or(-1);
+            log(&format!(
+                "no client holds the downlink's pipe {DOWNLINK_PIPE}, so the rules fall back to client {FLT_EP_DEFAULT} ({}), which holds pipe {pipe}",
+                client(FLT_EP_DEFAULT)
+            ));
+            (FLT_EP_DEFAULT, pipe)
+        }
+    }
 }
 
 /// One routing or filtering rule's attributes, all of them zero for a rule
@@ -463,9 +543,10 @@ pub fn snapshot(when: &str) -> String {
 }
 
 /// What one dump of the hardware's v4 filter table holds: how many rules there
-/// are, and how many of them name each routing table.
+/// are, how many of them name each routing table, and how many sit on each
+/// endpoint.
 ///
-/// The two are counted rather than derived from each other because the three
+/// The three are counted rather than derived from each other because the
 /// numbers in play are not one space. A rule names its table by `rt_tbl_idx`,
 /// a routing table is looked up by a handle, and the software view under
 /// debugfs prints a `tbl_idx` of its own; which of them equals which is not
@@ -480,6 +561,7 @@ pub fn snapshot(when: &str) -> String {
 struct FltReading {
     total: usize,
     by_tbl: BTreeMap<u64, usize>,
+    by_ep: BTreeMap<u32, usize>,
 }
 
 impl FltReading {
@@ -490,6 +572,21 @@ impl FltReading {
         }
         let entries: Vec<String> = self.by_tbl.iter().map(|(tbl, count)| format!("{tbl}:{count}")).collect();
         format!("{{{}}}", entries.join(", "))
+    }
+
+    /// `{2:14, 10:1}`, with every endpoint in `also` listed even where no rule
+    /// names it: a table that is empty is the reading that matters, and a
+    /// count that leaves it out would say nothing about it.
+    fn per_ep(&self, also: &[u32]) -> String {
+        let mut entries = self.by_ep.clone();
+        for ep in also {
+            entries.entry(*ep).or_insert(0);
+        }
+        if entries.is_empty() {
+            return String::from("-");
+        }
+        let said: Vec<String> = entries.iter().map(|(ep, count)| format!("{ep}:{count}")).collect();
+        format!("{{{}}}", said.join(", "))
     }
 }
 
@@ -520,20 +617,41 @@ fn after(mark: usize, log: &[String]) -> Result<&[String]> {
 }
 
 /// Count the rules a dumped filter table holds and sort them by the routing
-/// table each one names.
+/// table and the endpoint each one names.
 ///
-/// A rule is counted where its `rule_idx` is written, and its table is taken
-/// wherever `rt_tbl_idx` appears, because the dump spreads one rule over
-/// several lines and those two fields need not be on the same one. A dump
-/// that names no table — an empty table, a header, the modem's own system
-/// table — is a total of nothing and no entry in the histogram, not a failure.
+/// A rule is counted where its `rule_idx` is written, and its table and its
+/// endpoint are taken from wherever those fields appear, because the dump
+/// spreads one rule over several lines and none of them need be the same one.
+/// A dump that names no table — an empty table, a header, the modem's own
+/// system table — is a total of nothing and no entry in either count, not a
+/// failure.
 fn read_filter_table(dumped: &[String]) -> FltReading {
     const RULE: &str = "rule_idx:";
     const TABLE: &str = "rt_tbl_idx:";
+    const EP: &str = "ep_idx:";
+    const HEADER: &str = "filtering table ep:";
     let mut reading = FltReading::default();
+    // A rule belongs to the endpoint last named above it: the dump writes
+    // `ep_idx` and `rule_idx` on one line here, but the fields of a rule are
+    // spread over several lines, so the two are not read from the same one.
+    let mut ep: Option<u32> = None;
     for line in dumped {
         let lower = line.to_ascii_lowercase();
-        reading.total += lower.matches(RULE).count();
+        if let Some(at) = lower.find(HEADER) {
+            ep = number_after(&lower[at + HEADER.len()..]).and_then(|value| u32::try_from(value).ok()).or(ep);
+        }
+        if let Some(value) = lower
+            .find(EP)
+            .and_then(|at| number_after(&lower[at + EP.len()..]))
+            .and_then(|value| u32::try_from(value).ok())
+        {
+            ep = Some(value);
+        }
+        let rules = lower.matches(RULE).count();
+        reading.total += rules;
+        if let Some(ep) = ep.filter(|_| rules > 0) {
+            *reading.by_ep.entry(ep).or_default() += rules;
+        }
         let mut at = 0;
         while let Some(found) = lower[at..].find(TABLE) {
             at += found + TABLE.len();
@@ -617,21 +735,17 @@ fn log(line: &str) {
 ///
 /// A rule added before one that cannot be added is taken back out again, so
 /// that a run that stopped half way leaves nothing behind.
-pub fn install(ep: u32) -> Result<String> {
+pub fn install(named: Option<u32>) -> Result<String> {
+    let ipa = Ipa::open().context("open the IPA's control device")?;
+    let (ep, pipe) = resolve_client(&ipa, named);
+    // The endpoint the dump counts rules by, where the client has one: it is
+    // what the per-endpoint count is asked to show even while it is empty.
+    let endpoint: Vec<u32> = u32::try_from(pipe).ok().into_iter().collect();
     log(&format!(
         "install: asked to install on pipe of client {ep} ({}), for {WAN_RT_TABLE}",
         client(ep)
     ));
     let before = snapshot("before the rules");
-    let ipa = Ipa::open().context("open the IPA's control device")?;
-    for (client, named) in [(APPS_WAN_PROD, "APPS_WAN_PROD"), (APPS_WAN_CONS, "APPS_WAN_CONS"), (Q6_WAN_PROD, "Q6_WAN_PROD")] {
-        let line = match ipa.pipe_of(client) {
-            Ok(pipe) if pipe >= 0 => format!("{named} ({client}) is pipe {pipe}"),
-            Ok(pipe) => format!("{named} ({client}) is given no pipe ({pipe})"),
-            Err(e) => format!("{named} ({client}) could not be asked: {e:#}"),
-        };
-        log(&line);
-    }
     let v4 = ipa
         .rt_tbl(V4, WAN_RT_TABLE)
         .context("look up the v4 default WAN routing table")?;
@@ -643,7 +757,7 @@ pub fn install(ep: u32) -> Result<String> {
 
     let mut reading = filter_reading();
     log(&format!(
-        "before the rules, {FILTER_TABLE} for {WAN_RT_TABLE} on the pipe of client {ep} ({}) holds {}; rt_tbl_idx: {}",
+        "before the rules, {FILTER_TABLE} for {WAN_RT_TABLE} on the pipe of client {ep} ({}) holds {}; rt_tbl_idx: {}; per-ep: {}",
         client(ep),
         match &reading {
             Ok(found) => format!("{} rules", found.total),
@@ -651,6 +765,10 @@ pub fn install(ep: u32) -> Result<String> {
         },
         match &reading {
             Ok(found) => found.histogram(),
+            Err(_) => String::from("-"),
+        },
+        match &reading {
+            Ok(found) => found.per_ep(&endpoint),
             Err(_) => String::from("-"),
         },
     ));
@@ -713,16 +831,18 @@ pub fn install(ep: u32) -> Result<String> {
     snapshot("after the rules");
     let in_hw = match (&reading, before_total) {
         (Ok(after), Some(before)) => format!(
-            "rules in HW = {} (before {before}, after {}; rt_tbl_idx: {})",
+            "rules in HW = {} (before {before}, after {}; rt_tbl_idx: {}; per-ep: {})",
             after.total,
             after.total,
-            after.histogram()
+            after.histogram(),
+            after.per_ep(&endpoint)
         ),
         (Ok(after), None) => format!(
-            "rules in HW = {} (before not read, after {}; rt_tbl_idx: {})",
+            "rules in HW = {} (before not read, after {}; rt_tbl_idx: {}; per-ep: {})",
             after.total,
             after.total,
-            after.histogram()
+            after.histogram(),
+            after.per_ep(&endpoint)
         ),
         (Err(e), _) => format!("rules in HW = not read ({e:#})"),
     };
@@ -947,6 +1067,56 @@ mod tests {
         let reading = read_filter_table(&dumped);
         assert_eq!(reading.total, 3);
         assert_eq!(reading.histogram(), "{3:2, 4:1}", "one entry per table, in the table's own order");
+    }
+
+    /// A rule belongs to the endpoint named above it, which is not always on
+    /// the line the rule is counted on: the dump spreads a rule over several
+    /// lines and the section header names the table's endpoint of its own.
+    #[test]
+    fn a_dumped_table_is_counted_by_the_endpoint_each_rule_sits_on() {
+        let dumped = as_log(&[
+            "=== Filtering Table ep:2 = Hashable Rules ===",
+            "-->No rules. Empty tbl or modem sys table",
+            "=== Filtering Table ep:2 = Non-Hashable Rules ===",
+            "ep_idx:2 rule_idx:0 act:0 rt_tbl_idx:3 ",
+            "rule_id:512 cnt_id:0 prio:0",
+            "ep_idx:2 rule_idx:1 act:0 rt_tbl_idx:3 ",
+            "rule_id:513 cnt_id:0 prio:1",
+            "=== Filtering Table ep:10 = Hashable Rules ===",
+            "-->No rules. Empty tbl or modem sys table",
+            "=== Filtering Table ep:10 = Non-Hashable Rules ===",
+            "ep_idx:10 rule_idx:0 act:0 rt_tbl_idx:3 ",
+            "rule_id:514 cnt_id:0 prio:0",
+        ]);
+        let reading = read_filter_table(&dumped);
+        assert_eq!(reading.total, 3);
+        assert_eq!(reading.per_ep(&[]), "{2:2, 10:1}");
+    }
+
+    /// A table with no rule on it is said to have none, and not left out: the
+    /// endpoint the rules are about to go on is what a run reads to see
+    /// whether they arrived.
+    #[test]
+    fn an_endpoint_with_no_rule_of_its_own_is_counted_as_none() {
+        let dumped = as_log(&[
+            "=== Filtering Table ep:2 = Non-Hashable Rules ===",
+            "ep_idx:2 rule_idx:0 act:0 rt_tbl_idx:3 ",
+            "rule_id:512 cnt_id:0 prio:0",
+        ]);
+        let reading = read_filter_table(&dumped);
+        assert_eq!(reading.per_ep(&[DOWNLINK_PIPE as u32]), "{2:1, 10:0}", "the downlink's own endpoint is shown while it is still empty");
+        assert_eq!(FltReading::default().per_ep(&[]), "-", "a table with no rule at all names no endpoint");
+    }
+
+    /// The client is looked for by the pipe it holds, since the downlink's
+    /// number is the driver's own and is not one the header names.
+    #[test]
+    fn the_downlink_s_client_is_the_one_holding_its_pipe() {
+        let found = [(0u32, 2i32), (52, 12), (44, DOWNLINK_PIPE), (35, 24)];
+        assert_eq!(downlink_client(&found), Some(44), "the client is found by its pipe and not by its number");
+        assert_eq!(downlink_client(&[(0, 2), (52, 12), (35, 24)]), None, "no client holding the pipe is nothing found, and not the nearest one");
+        assert_eq!(downlink_client(&[]), None, "a driver that answered nothing found nothing");
+        assert_eq!(FLT_EP_DEFAULT, Q6_WAN_PROD, "the fallback is the client the rules went on before the pipe was looked for");
     }
 
     #[test]

@@ -437,7 +437,7 @@ fn main() -> Result<()> {
             if status {
                 cellular::status(modem)
             } else if flt_only {
-                cellular::flt_only(flt_ep.unwrap_or_else(skyward_net::ipa::flt_ep))
+                cellular::flt_only(flt_ep.or_else(skyward_net::ipa::flt_ep))
             } else if dial {
                 cellular::dial(modem, wifi, apn.as_deref(), subscription, pin_file.as_deref())
             } else if probe {
