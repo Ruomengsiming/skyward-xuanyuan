@@ -25,6 +25,7 @@
 //! offsets asserted at the bottom of this file were printed from that header
 //! by a C compiler, not counted by hand.
 
+use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -461,25 +462,49 @@ pub fn snapshot(when: &str) -> String {
     line
 }
 
-/// How many rules the hardware's v4 filter table holds that name each of
-/// `handles`, one count for each handle in the order given.
+/// What one dump of the hardware's v4 filter table holds: how many rules there
+/// are, and how many of them name each routing table.
+///
+/// The two are counted rather than derived from each other because the three
+/// numbers in play are not one space. A rule names its table by `rt_tbl_idx`,
+/// a routing table is looked up by a handle, and the software view under
+/// debugfs prints a `tbl_idx` of its own; which of them equals which is not
+/// assumed here. The total is what is compared across an install, and the
+/// histogram says where a new rule pointed without naming a handle at all.
 ///
 /// This is the reading that tells the two shapes of a missing downlink apart:
 /// rules that are in the hardware but carry nothing say the modem sends
-/// nothing, and rules that are not in the hardware at all say this side never
-/// got them in. It is also what says whether a dial's rules are already
-/// there, since a second pair over them would be a pair nothing takes out.
-fn rules_in_hw(handles: &[u32]) -> Result<Vec<usize>> {
+/// nothing, and a total that does not rise when a rule is added says this side
+/// never got it in.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FltReading {
+    total: usize,
+    by_tbl: BTreeMap<u64, usize>,
+}
+
+impl FltReading {
+    /// `{3:2}`, or `-` for a table that holds no rule at all.
+    fn histogram(&self) -> String {
+        if self.by_tbl.is_empty() {
+            return String::from("-");
+        }
+        let entries: Vec<String> = self.by_tbl.iter().map(|(tbl, count)| format!("{tbl}:{count}")).collect();
+        format!("{{{}}}", entries.join(", "))
+    }
+}
+
+/// Read the hardware's v4 filter table as it stands now.
+///
+/// A dump that cannot be told apart from an earlier one is refused rather than
+/// counted: a count of nothing reads as a table without rules, which is a
+/// different answer from a table that could not be read.
+fn filter_reading() -> Result<FltReading> {
     let mark = kernel_log().context("read the kernel's log before the filter table is dumped")?.len();
     if let Err(e) = std::fs::read(FILTER_TABLE) {
         bail!("{FILTER_TABLE} was not dumped: {e}");
     }
     let log = kernel_log().context("read the kernel's log after the filter table was dumped")?;
-    let named = rt_tbl_handles(after(mark, &log)?);
-    Ok(handles
-        .iter()
-        .map(|handle| named.iter().filter(|value| **value == u64::from(*handle)).count())
-        .collect())
+    Ok(read_filter_table(after(mark, &log)?))
 }
 
 /// The lines the kernel's log holds after the first `mark` of them.
@@ -494,25 +519,30 @@ fn after(mark: usize, log: &[String]) -> Result<&[String]> {
     })
 }
 
-/// The value of every `rt_tbl_hdl` field in a dumped filter table.
+/// Count the rules a dumped filter table holds and sort them by the routing
+/// table each one names.
 ///
-/// What separates a field's name from its value is not the same on every
-/// kernel, and a handle is written both in decimal and as hex, so what is
-/// taken is the first number after the name whichever way it is written.
-fn rt_tbl_handles(dumped: &[String]) -> Vec<u64> {
-    const FIELD: &str = "rt_tbl_hdl";
-    let mut values = Vec::new();
+/// A rule is counted where its `rule_idx` is written, and its table is taken
+/// wherever `rt_tbl_idx` appears, because the dump spreads one rule over
+/// several lines and those two fields need not be on the same one. A dump
+/// that names no table — an empty table, a header, the modem's own system
+/// table — is a total of nothing and no entry in the histogram, not a failure.
+fn read_filter_table(dumped: &[String]) -> FltReading {
+    const RULE: &str = "rule_idx:";
+    const TABLE: &str = "rt_tbl_idx:";
+    let mut reading = FltReading::default();
     for line in dumped {
         let lower = line.to_ascii_lowercase();
+        reading.total += lower.matches(RULE).count();
         let mut at = 0;
-        while let Some(found) = lower[at..].find(FIELD) {
-            at += found + FIELD.len();
+        while let Some(found) = lower[at..].find(TABLE) {
+            at += found + TABLE.len();
             if let Some(value) = number_after(&line[at..]) {
-                values.push(value);
+                *reading.by_tbl.entry(value).or_default() += 1;
             }
         }
     }
-    values
+    reading
 }
 
 /// The first number in `text`, after whatever separates it from the name of
@@ -573,11 +603,17 @@ fn log(line: &str) {
 /// data path was programmed, and a rule pointing at a table that is not there
 /// would be either refused or, worse, point at whatever the handle became.
 ///
-/// What the hardware holds is read before anything is added, which is the
-/// reading that says whether the rules are missing or merely carrying
-/// nothing, and a rule of this run's own that is there already is left alone:
-/// a dial that runs again on a call already up would otherwise stack a second
-/// pair of rules that nothing takes out.
+/// What the hardware holds is counted before anything is added and again after
+/// each rule is, and the rise between the two counts is what says whether the
+/// rules are missing or merely carrying nothing. The count is of every rule
+/// the table holds and not of rules naming one handle: this kernel's dump
+/// prints `rt_tbl_idx` and no handle at all, so a count taken by handle can
+/// only ever read zero.
+///
+/// Whether a rule of this run's own is already in the hardware is decided by
+/// that same rise, because the dump cannot be asked which rule is whose. A
+/// rule whose add leaves the count where it was did not reach the hardware,
+/// and that is said rather than counted as installed.
 ///
 /// A rule added before one that cannot be added is taken back out again, so
 /// that a run that stopped half way leaves nothing behind.
@@ -605,40 +641,40 @@ pub fn install(ep: u32) -> Result<String> {
         .context("look up the v6 default WAN routing table")?;
     log(&format!("{WAN_RT_TABLE} for v6 is handle {v6}"));
 
-    let found = rules_in_hw(&[v4, v6]);
-    let (in_hw, there) = match &found {
-        Ok(counts) => (
-            format!(
-                "rules in HW = {} ({} naming handle {v4}, {} naming handle {v6})",
-                counts.iter().sum::<usize>(),
-                counts[0],
-                counts[1]
-            ),
-            [counts[0] > 0, counts[1] > 0],
-        ),
-        // A reading that could not be taken is not a table without rules, so
-        // the rules are sent as they were before this reading existed.
-        Err(e) => (format!("rules in HW = not read ({e:#})"), [false, false]),
-    };
+    let mut reading = filter_reading();
     log(&format!(
-        "{in_hw}, in {FILTER_TABLE} for {WAN_RT_TABLE} on the pipe of client {ep} ({}), before the rules are added",
-        client(ep)
+        "before the rules, {FILTER_TABLE} for {WAN_RT_TABLE} on the pipe of client {ep} ({}) holds {}; rt_tbl_idx: {}",
+        client(ep),
+        match &reading {
+            Ok(found) => format!("{} rules", found.total),
+            Err(e) => format!("a count that was not read ({e:#})"),
+        },
+        match &reading {
+            Ok(found) => found.histogram(),
+            Err(_) => String::from("-"),
+        },
     ));
+    let before_total = reading.as_ref().ok().map(|found| found.total);
 
     let mut placed = [String::new(), String::new()];
     let mut added: Vec<(u32, u32)> = Vec::new();
     for (at, (ip, hdl)) in [(V4, v4), (V6, v6)].into_iter().enumerate() {
-        if there[at] {
-            let line = format!("the {} rule is in the hardware already, so none is added", family(ip));
-            log(&line);
-            placed[at] = String::from("in the hardware already");
-            continue;
-        }
         match ipa.add_flt(ip, ep, hdl) {
             Ok(handle) => {
                 log(&format!("the {} rule is handle {handle}, on pipe of client {ep} ({}), handing everything to {hdl}", family(ip), client(ep)));
-                placed[at] = handle.to_string();
                 added.push((ip, handle));
+                let was = reading.as_ref().ok().map(|found| found.total);
+                reading = filter_reading();
+                let rose = match (&reading, was) {
+                    (Ok(found), Some(was)) => found.total > was,
+                    _ => true,
+                };
+                if rose {
+                    placed[at] = handle.to_string();
+                } else {
+                    log(&format!("the {} rule {handle} was taken by the driver but the table's count did not rise, so it is not in the hardware", family(ip)));
+                    placed[at] = format!("{handle}, which did not raise the table's count");
+                }
             }
             Err(e) => {
                 let mut back = Vec::new();
@@ -672,9 +708,28 @@ pub fn install(ep: u32) -> Result<String> {
             log(&format!("the {} lookup of {hdl} was not given back: {e:#}", family(ip)));
         }
     }
-    // The same reading again, so that the two dumps in the log are what says
-    // whether anything but this run's own rules moved.
+    // The same dump again, so that the two in the log are what says whether
+    // anything but this run's own rules moved.
     snapshot("after the rules");
+    let in_hw = match (&reading, before_total) {
+        (Ok(after), Some(before)) => format!(
+            "rules in HW = {} (before {before}, after {}; rt_tbl_idx: {})",
+            after.total,
+            after.total,
+            after.histogram()
+        ),
+        (Ok(after), None) => format!(
+            "rules in HW = {} (before not read, after {}; rt_tbl_idx: {})",
+            after.total,
+            after.total,
+            after.histogram()
+        ),
+        (Err(e), _) => format!("rules in HW = not read ({e:#})"),
+    };
+    log(&format!(
+        "{in_hw}, in {FILTER_TABLE} for {WAN_RT_TABLE} on the pipe of client {ep} ({})",
+        client(ep)
+    ));
     Ok(format!(
         "{WAN_RT_TABLE} is {v4} for v4 and {v6} for v6; {in_hw}; on the pipe of client {ep} ({}) the v4 rule is {} and the v6 rule is {}; {before}",
         client(ep),
@@ -831,26 +886,67 @@ mod tests {
         assert!(GetRtTbl::new(V4, &"n".repeat(IPA_RESOURCE_NAME_MAX), 0).is_err(), "a name that does not fit is refused rather than cut");
     }
 
-    /// The rules a dump holds are counted by the table each one names, which
-    /// is what says whether this side's rules are in the hardware at all.
+    /// One rule as this kernel prints it: the fields are spread over several
+    /// lines, and `rt_tbl_idx` is the field that names the table.
+    fn as_log(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|line| format!("[  229.191873] {line}")).collect()
+    }
+
     #[test]
-    fn a_dumped_table_is_read_for_the_handle_each_of_its_rules_names() {
-        let dumped: Vec<String> = [
-            "[  100.000000] IPA_FLT_TBL_START",
-            "[  100.000000] rule_hdl 0x5",
-            "[  100.000000] rt_tbl_hdl 0x3",
-            "[  100.000000] rule_hdl 0x6",
-            "[  100.000000] rt_tbl_hdl=4",
-            "[  100.000000] rule_hdl 0x7",
-            "[  100.000000] RT_TBL_HDL: 0x3",
-            "[  100.000000] rule_hdl 0x8",
-            "[  100.000000] rt_tbl_hdl 0x0",
-            "[  100.000000] IPA_FLT_TBL_END",
-        ]
-        .iter()
-        .map(|line| (*line).to_string())
-        .collect();
-        assert_eq!(rt_tbl_handles(&dumped), [3, 4, 3, 0], "a rule's handle is read however the dump writes it, and a rule naming no table is counted as naming none");
+    fn a_dumped_table_is_counted_by_the_rules_it_holds() {
+        let dumped = as_log(&[
+            "=== Filtering Table ep:2 = Hashable Rules ===",
+            "ep_idx:2 rule_idx:0 act:0 rt_tbl_idx:3 ",
+            "attrib_mask:00000022 retain_hdr:0 ",
+            "rule_id:512 cnt_id:0 prio:0",
+            "close_aggr_irq_mod 0",
+            "pdn: 0, set_metadata: 0 ",
+            "protocol:1 ",
+            "(ofst_meq32: ofst:12 mask:0xffffffe0 val:0xc0000000) ",
+            "ep_idx:2 rule_idx:1 act:0 rt_tbl_idx:3 ",
+            "rule_id:513 cnt_id:0 prio:1",
+            "=== Filtering Table ep:2 = Non-Hashable Rules ===",
+            "-->No rules. Empty tbl or modem sys table",
+        ]);
+        let reading = read_filter_table(&dumped);
+        assert_eq!(reading.total, 2, "a rule is counted once, however many lines its fields take");
+        assert_eq!(reading.histogram(), "{3:2}", "both rules name the same table");
+    }
+
+    #[test]
+    fn a_rule_names_its_table_on_a_line_of_its_own() {
+        let dumped = as_log(&[
+            "ep_idx:2 rule_idx:0 act:0 ",
+            "rt_tbl_idx:3 ",
+            "rule_id:512 cnt_id:0 prio:0",
+        ]);
+        let reading = read_filter_table(&dumped);
+        assert_eq!(reading.total, 1);
+        assert_eq!(reading.by_tbl.get(&3), Some(&1), "the table is taken wherever it is written, not from the line the rule is counted on");
+    }
+
+    #[test]
+    fn an_empty_table_is_no_rules_and_not_a_failure() {
+        let dumped = as_log(&[
+            "=== Filtering Table ep:2 = Hashable Rules ===",
+            "=== Filtering Table ep:2 = Non-Hashable Rules ===",
+            "-->No rules. Empty tbl or modem sys table",
+        ]);
+        let reading = read_filter_table(&dumped);
+        assert_eq!(reading.total, 0);
+        assert_eq!(reading.histogram(), "-", "a table holding no rule names no table at all");
+    }
+
+    #[test]
+    fn a_histogram_says_which_table_each_rule_points_at() {
+        let dumped = as_log(&[
+            "ep_idx:2 rule_idx:0 act:0 rt_tbl_idx:3 ",
+            "ep_idx:2 rule_idx:1 act:0 rt_tbl_idx:4 ",
+            "ep_idx:2 rule_idx:2 act:0 rt_tbl_idx:3 ",
+        ]);
+        let reading = read_filter_table(&dumped);
+        assert_eq!(reading.total, 3);
+        assert_eq!(reading.histogram(), "{3:2, 4:1}", "one entry per table, in the table's own order");
     }
 
     #[test]
