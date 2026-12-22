@@ -1,6 +1,6 @@
 # 开发状态
 
-最后更新：2026-12-21 · 对应版本 `v0.6.3` · 目标机型 小米 15 Ultra（`xuanyuan`）
+最后更新：2026-12-22 · 对应版本 `v0.6.3` · 目标机型 小米 15 Ultra（`xuanyuan`）
 
 这份文档记录**当前进度、已知问题、下一步**，供换机器继续开发时快速接上。
 可复用的硬知识（踩过的坑、机制、红线）在
@@ -44,7 +44,7 @@
 | 拿到公网 IP、默认路由、DNS | ✅ |
 | rmnet 链路 + 地址 + 路由 | ✅ |
 | **上行（发得出去）** | ✅ `hw_tx`/`tx_compl` 随流量增长 |
-| **下行（收得回来）** | ❌ `wan_rx` 恒 0，modem 未向 IPA 交付任何包 |
+| **下行（收得回来）** | ❓ 未证实：原判据 `wan_rx` / `drop_packet_cnt` 已证伪，须按 `rmnet_skyward` 的 `rx_packets` 重测 |
 | **USB 输入电流** | ⚠️ 投票写入与回读正常，但端口实际只供给约三分之一 |
 | 整机复位 | ✅ 已消除（`remoteproc recovery=enabled` + 禁止重载 IPA + 不卸载 WLAN 驱动） |
 
@@ -52,23 +52,63 @@
 
 ## 三、已知问题与下一步
 
-### P1 下行 0 包（阻塞「蜂窝可用」）
+### P1 下行是否真的坏了（原判据已被证伪，未证实）
 
 **已排除**：固件缺失、握手失败、报文解析错误、过滤/路由表未建立、接口名不对。
 
-**现状**：`ipa_dflt_wan_rt` 的 `tbl_ref` 已从 0 变为 2（v4/v6 各引用一次），
-`invalid rt tbl addr` 已消失，说明表已下硬件；但 `hw_stats/drop` 里
-`APPS_WAN_CONS drop_packet_cnt = 0` —— 不是被丢，而是**根本没到**。
+**原结论不成立。** 早前把下行判为「❌ 0 包」，用的是 IPA `stats` 里的 `wan_rx`
+和 `hw_stats/drop` 里 `APPS_WAN_CONS` 的 `drop_packet_cnt`。在**正常工作**的 Android
+数据通路上（`rmnet_data4` 已搬 1.74 GB 下行、rx 681165 包）实测，这两个数同样说明不了
+任何事：
+
+- 该链路同期 `hw_tx=466763`、`tx_compl=468620`，而 **`wan_rx=0`** ——
+  健康链路上 `wan_rx` 也是 0，它不是下行判据。
+- `hw_stats/enable_drop_stats` 的权限是 `--w--w----`（写专用），`cat` 直接回
+  `Invalid argument`：drop 统计默认没开，`drop_packet_cnt=0` 毫无意义。
+- 4 张表的 `tbl_ref` 全为 `0`，且 `Routing Table 8` 仍报
+  `ipa3_rt_read_tbl_from_hw:2511 invalid rt tbl addr`：`tbl_ref` 与
+  `invalid rt tbl addr` 都不能当判据。
+
+所以 **recovery 的下行到底坏没坏，目前并不知道**。这一节从「已确认的故障」降为
+「未证实的假设」：先按下面的判据重测，再谈改什么。
+
+**正确判据**：`rmnet_*` 接口自己的 `rx_packets`
+（`/sys/class/net/rmnet_skyward/statistics/rx_packets`，配
+`toybox ping -I rmnet_skyward` 是否真收得到），**v4 与 v6 各测一次**。只有两个族都
+收得到包，才能说下行通了。
+
+**Android 侧对照（可复用的参照）**：
+
+- 正常下行的过滤规则是 **`ep:2` 与 `ep:10` 上各 14 条**（`rule_id` 512–534、
+  `prio` 0–22、`rt_tbl_idx` 3/4/2），全部 `pdn:0, set_metadata:0`。它们指向的
+  hw 路由表 3/4 里只有一条 catch-all（`rule_id:254 prio:254 protocol:255 → dst ep:22`）。
+  recovery 现在**每个地址族只有一条**，与这个结构差得很远。
+- **头插入体现在路由规则的 `hdr_ofst[words]` 上，不在 debugfs 的 `hdr` 表里**：
+  `COMRTBLLANv4`（`tbl_idx` 13）与 `WANRTBLv6`（`tbl_idx` 14）的规则是
+  `hdr_ofst[words]:18`（例：`attrib_mask:00004008 dst:121 ep:33 rule_id:9 prio:1`），
+  而 `ipa_dflt_wan_rt`（`tbl_idx` 12）是 `hdr_ofst:0`。**只往 `ipa_dflt_wan_rt`
+  写规则 = 没有头插入。**
+- `hdr_proc_ctx` 在本内核上**不存在**，实际文件名是 `proc_ctx`；`hdr` / `proc_ctx` /
+  `ip4_nat` 读回零输出，内容取不到。
+- 读表要记住：`ip4_flt` 的**软件视图不完整**（只剩 `ep:6` 两条），逐条 diff 必须用
+  `ip4_flt_hw`；软件里的 `tbl_idx`（11–14）与过滤规则里的 `rt_tbl_idx`（2–6）
+  不是同一个索引空间。
 
 **下一步（按优先级）**：
 
-1. 在 **Android 侧**把数据通话拉起来，dump 它的 `ip4_flt` / `ip4_rt`，
-   与 recovery 侧逐条 diff。Android 上 `ipacm` 是正常工作的，它的表就是
-   正确答案，能直接看出还缺哪一步（`ADD_HDR_PROC_CTX`、NAT、mux 额外配置等）。
-2. 检查 `IPA_SET_MTU` 这条通知链。stock 栈会发（`msg` 表里 `W:11 R:11`），
-   我们发 0 次。它发往用户态 `ipacm` 而非 modem，但可能触发后续配置。
-3. 注意 `PUT_RT_TBL` 返回 `EINVAL`（`ipa_put_rt_tbl:2154 lookup failed`），
-   导致 `tbl_ref` 每次 dial +2 泄漏。不影响功能，但要修。
+1. 按上面的判据重测下行：`rmnet_skyward` 的 `rx_packets`，v4 与 v6 各一次。先确认
+   到底坏没坏。
+2. 真机跑 `cellular --dial` 后 `dmesg | grep "rules in HW = "`：这个数区分「规则没真进
+   硬件」与「规则进了但 modem 不送包」，要不要碰 mask/prio、换管道、动 NAT 全看它。
+   （`PUT_RT_TBL` 的载荷已修：不再只发一个裸 handle，而是发与查询同构的 40 字节消息；
+   该内核若仍回 `EINVAL`，只记一次日志、不再重试，每次 dial 泄漏 +2 不影响功能。）
+3. 与 Android 侧对照逐条 diff（用 `ip4_flt_hw`，不是 `ip4_flt`）：规则条数、
+   `rt_tbl_idx`，以及目标路由表的规则是否带 `hdr_ofst[words]:18`。
+4. `IPA_SET_MTU` 只当**观测项**：它**没有 uapi**，我们发不了也不该发——它是驱动与 uC
+   之间的内部消息。Android 上 `msg[39] W:54 R:54`、recovery 0 次，看 `ipa-stats` 里
+   uC 是否 `UC READY` 就够，**不是待实现的功能**。
+5. `WAN_UPSTREAM_ROUTE_ADD` 在 Android 上是 `W:0 R:0`，**recovery 不发它不算缺陷**，
+   不用再追。
 
 ### P2 蜂窝的稳定性
 
@@ -142,7 +182,8 @@ ln -s /system/bin/recovery /tmp/skyward
 
 - 验证蜂窝**必须绑接口**：`toybox ping -I rmnet_skyward ...`。
   `wlan0` 的 metric 0 永远压过蜂窝的 30000，plain ping 通过说明不了任何事。
-- 验证下行看 **`rmnet_skyward` 的 rx 计数**，不要看 `wan_rx`（假指标）。
+- 验证下行看 **`rmnet_skyward` 的 rx 计数**，不要看 `wan_rx`（假指标，健康链路上也是 0）；
+  `drop_packet_cnt` 同理不能用（`enable_drop_stats` 默认没开，且写专用）。
 - 验证充电看 **`usb/current_now` 与 `capacity`**，不要看 `battery/current_now`（符号会翻转）。
 
 ---
