@@ -14,14 +14,21 @@
 //! headers and the routing tables are the kernel's, and the only thing added
 //! is a rule of this module's own, which `del` takes back out again.
 //!
+//! What a table holds is not read from its file under debugfs: a read of one
+//! writes the whole table into the kernel's log and answers with no bytes at
+//! all, so the reading is taken from the log's own tail afterwards. The log is
+//! never cleared to take one — it holds the only record of everything else
+//! that went wrong in this boot.
+//!
 //! The layout of everything sent through the device is the kernel's own
 //! `include/uapi/linux/msm_ipa.h`, copied field for field; the sizes and
 //! offsets asserted at the bottom of this file were printed from that header
 //! by a C compiler, not counted by hand.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 
 /// The driver's control device, which is what every request below goes to.
 const IPA_DEVICE: &str = "/dev/ipa";
@@ -196,6 +203,37 @@ struct GetRtTbl {
     hdl: u32,
 }
 
+impl GetRtTbl {
+    /// The message a routing table is named in, for both of the requests that
+    /// name one: the lookup, which fills the handle in, and the release,
+    /// which has to carry it.
+    ///
+    /// The driver reads the whole message either way — it finds the table by
+    /// its family and name, not by a handle alone — so a request that carried
+    /// the handle and nothing else would have the driver read whatever
+    /// follows it in memory as the name.
+    fn new(ip: u32, name: &str, hdl: u32) -> Result<Self> {
+        ensure!(
+            name.len() < IPA_RESOURCE_NAME_MAX,
+            "{name} is too long a name for a routing table"
+        );
+        let mut asked = Self {
+            ip,
+            name: [0; IPA_RESOURCE_NAME_MAX],
+            hdl,
+        };
+        asked.name[..name.len()].copy_from_slice(name.as_bytes());
+        Ok(asked)
+    }
+}
+
+/// Whether this kernel has already said that a table it made for itself
+/// cannot be released by a caller: the driver's answer is `EINVAL` whatever
+/// the message carries, so asking again on every dial would only fill the log
+/// with a refusal that says nothing new. The count then stays where it is,
+/// which changes nothing about the rules pointing at the table.
+static NOT_RELEASABLE: AtomicBool = AtomicBool::new(false);
+
 /// The driver's control device, held open for as long as its tables are being
 /// asked about.
 pub struct Ipa {
@@ -243,16 +281,7 @@ impl Ipa {
     /// with `EFAULT` and no handle at all, which is the whole of what a run
     /// that never made its tables looks like.
     pub fn rt_tbl(&self, ip: u32, name: &str) -> Result<u32> {
-        ensure!(
-            name.len() < IPA_RESOURCE_NAME_MAX,
-            "{name} is too long a name for a routing table"
-        );
-        let mut asked = GetRtTbl {
-            ip,
-            name: [0; IPA_RESOURCE_NAME_MAX],
-            hdl: 0,
-        };
-        asked.name[..name.len()].copy_from_slice(name.as_bytes());
+        let mut asked = GetRtTbl::new(ip, name, 0)?;
         // SAFETY: the request is a struct the kernel reads and writes back in place.
         let answered = unsafe { libc::ioctl(self.fd.as_raw_fd(), IPA_IOC_GET_RT_TBL as _, &mut asked as *mut GetRtTbl) };
         if answered < 0 {
@@ -273,12 +302,29 @@ impl Ipa {
     }
 
     /// Give back a routing table's lookup count.
-    pub fn put_rt_tbl(&self, hdl: u32) -> Result<()> {
-        let mut asked = hdl;
-        // SAFETY: the request takes the handle itself as its argument.
-        let answered = unsafe { libc::ioctl(self.fd.as_raw_fd(), IPA_IOC_PUT_RT_TBL as _, &mut asked as *mut u32) };
+    ///
+    /// The request carries the table's family, name and handle, the same
+    /// message a lookup is sent as: the driver finds the table by name, so a
+    /// message holding only the handle makes it read whatever follows it in
+    /// memory as the name and answer `EINVAL` with a lookup that failed.
+    pub fn put_rt_tbl(&self, ip: u32, name: &str, hdl: u32) -> Result<()> {
+        if NOT_RELEASABLE.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mut asked = GetRtTbl::new(ip, name, hdl)?;
+        // SAFETY: the request is a struct the kernel reads in place.
+        let answered = unsafe { libc::ioctl(self.fd.as_raw_fd(), IPA_IOC_PUT_RT_TBL as _, &mut asked as *mut GetRtTbl) };
         if answered < 0 {
             let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINVAL) {
+                NOT_RELEASABLE.store(true, Ordering::Relaxed);
+                log(&format!(
+                    "{name} for {} is not one this kernel releases (the driver answered {answered}, {}), so its count stays where it is and this is not asked again",
+                    family(ip),
+                    errno(error.raw_os_error())
+                ));
+                return Ok(());
+            }
             bail!("handle {hdl} was not given back: {error} ({})", errno(error.raw_os_error()));
         }
         Ok(())
@@ -367,6 +413,10 @@ impl Ipa {
     }
 }
 
+/// The filter table, which is the one this module writes a rule into: what it
+/// holds is what says whether the rules are in the hardware at all.
+const FILTER_TABLE: &str = "/sys/kernel/debug/ipa/ip4_flt";
+
 /// The two files that dump the tables as the driver holds them.
 ///
 /// Reading one writes the whole table to the kernel's log and returns nothing
@@ -374,7 +424,7 @@ impl Ipa {
 /// rules were added is read from afterwards, and the empty answer is what
 /// that looks like from here.
 const TABLES: [(&str, &str); 2] = [
-    ("/sys/kernel/debug/ipa/ip4_flt", "the v4 filter table"),
+    (FILTER_TABLE, "the v4 filter table"),
     ("/sys/kernel/debug/ipa/ip4_rt", "the v4 routing table"),
 ];
 
@@ -384,23 +434,126 @@ const TABLES: [(&str, &str); 2] = [
 /// added to: the dump is taken before they are added and again after, and the
 /// two are what says whether anything else moved.
 pub fn snapshot(when: &str) -> String {
+    let mark = match kernel_log() {
+        Ok(log) => log.len(),
+        Err(e) => {
+            let line = format!("{when}: nothing was dumped, since the kernel's log cannot be read ({e:#})");
+            log(&line);
+            return line;
+        }
+    };
     let mut said = Vec::new();
     for (path, named) in TABLES {
-        match std::fs::read(path) {
-            // The driver dumps to the log and answers with nothing, so the
-            // count of bytes coming back is only ever worth saying when it is
-            // not zero.
-            Ok(held) => said.push(format!(
-                "{named} is in the kernel log ({} bytes came back{})",
-                held.len(),
-                if held.is_empty() { ", which is how it dumps" } else { "" }
-            )),
-            Err(e) => said.push(format!("{named} was not dumped ({path}: {e})")),
-        }
+        said.push(match std::fs::read(path) {
+            Ok(_) => format!("{named} is in the kernel log"),
+            Err(e) => format!("{named} was not dumped ({path}: {e})"),
+        });
     }
+    said.push(match kernel_log() {
+        Ok(log) => match after(mark, &log) {
+            Ok(dumped) => format!("{} lines came of them", dumped.len()),
+            Err(e) => format!("{e:#}"),
+        },
+        Err(e) => format!("the kernel's log could not be read back ({e:#})"),
+    });
     let line = format!("{when}: {}", said.join("; "));
     log(&line);
     line
+}
+
+/// How many rules the hardware's v4 filter table holds that name each of
+/// `handles`, one count for each handle in the order given.
+///
+/// This is the reading that tells the two shapes of a missing downlink apart:
+/// rules that are in the hardware but carry nothing say the modem sends
+/// nothing, and rules that are not in the hardware at all say this side never
+/// got them in. It is also what says whether a dial's rules are already
+/// there, since a second pair over them would be a pair nothing takes out.
+fn rules_in_hw(handles: &[u32]) -> Result<Vec<usize>> {
+    let mark = kernel_log().context("read the kernel's log before the filter table is dumped")?.len();
+    if let Err(e) = std::fs::read(FILTER_TABLE) {
+        bail!("{FILTER_TABLE} was not dumped: {e}");
+    }
+    let log = kernel_log().context("read the kernel's log after the filter table was dumped")?;
+    let named = rt_tbl_handles(after(mark, &log)?);
+    Ok(handles
+        .iter()
+        .map(|handle| named.iter().filter(|value| **value == u64::from(*handle)).count())
+        .collect())
+}
+
+/// The lines the kernel's log holds after the first `mark` of them.
+///
+/// A log that holds fewer lines than it did before the dump has wrapped, and
+/// then the table just dumped cannot be told from the one an earlier dump
+/// left. That is refused rather than counted: a count of nothing reads as
+/// rules that are not in the hardware, which is a different answer.
+fn after(mark: usize, log: &[String]) -> Result<&[String]> {
+    log.get(mark..).ok_or_else(|| {
+        anyhow!("the kernel's log wrapped while the table was dumped, so the table cannot be told from what was in it before")
+    })
+}
+
+/// The value of every `rt_tbl_hdl` field in a dumped filter table.
+///
+/// What separates a field's name from its value is not the same on every
+/// kernel, and a handle is written both in decimal and as hex, so what is
+/// taken is the first number after the name whichever way it is written.
+fn rt_tbl_handles(dumped: &[String]) -> Vec<u64> {
+    const FIELD: &str = "rt_tbl_hdl";
+    let mut values = Vec::new();
+    for line in dumped {
+        let lower = line.to_ascii_lowercase();
+        let mut at = 0;
+        while let Some(found) = lower[at..].find(FIELD) {
+            at += found + FIELD.len();
+            if let Some(value) = number_after(&line[at..]) {
+                values.push(value);
+            }
+        }
+    }
+    values
+}
+
+/// The first number in `text`, after whatever separates it from the name of
+/// the field it belongs to, written in decimal or as `0x`-hex.
+fn number_after(text: &str) -> Option<u64> {
+    let rest = text.trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '=');
+    match rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        Some(hex) => {
+            let end = hex.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(hex.len());
+            u64::from_str_radix(&hex[..end], 16).ok()
+        }
+        None => {
+            let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            rest[..end].parse().ok()
+        }
+    }
+}
+
+/// The kernel's log as `dmesg` prints it, a line at a time.
+///
+/// The request is the one that reads the log without clearing it: a cleared
+/// log is this boot's only record of everything else that went wrong gone,
+/// and the request that clears one is never sent from here.
+fn kernel_log() -> Result<Vec<String>> {
+    const READ_ALL: libc::c_int = 3;
+    const SIZE_BUFFER: libc::c_int = 10;
+    // SAFETY: the first request asks for a size and takes no buffer at all.
+    let size = unsafe { libc::klogctl(SIZE_BUFFER, std::ptr::null_mut(), 0) };
+    if size < 0 {
+        let error = std::io::Error::last_os_error();
+        bail!("the kernel's log could not be asked its size: {error} ({})", errno(error.raw_os_error()));
+    }
+    let mut held = vec![0u8; size as usize];
+    // SAFETY: the buffer is `size` bytes long, which is what is offered.
+    let read = unsafe { libc::klogctl(READ_ALL, held.as_mut_ptr().cast(), size) };
+    if read < 0 {
+        let error = std::io::Error::last_os_error();
+        bail!("the kernel's log could not be read: {error} ({})", errno(error.raw_os_error()));
+    }
+    held.truncate(read as usize);
+    Ok(held.split(|byte| *byte == b'\n').map(|line| String::from_utf8_lossy(line).into_owned()).collect())
 }
 
 /// What a run says it found and did, one line at a time, in the kernel's log
@@ -420,8 +573,14 @@ fn log(line: &str) {
 /// data path was programmed, and a rule pointing at a table that is not there
 /// would be either refused or, worse, point at whatever the handle became.
 ///
-/// The v4 rule is taken back out again where the v6 one cannot be added, so
-/// that a run that stopped half way leaves no rule behind.
+/// What the hardware holds is read before anything is added, which is the
+/// reading that says whether the rules are missing or merely carrying
+/// nothing, and a rule of this run's own that is there already is left alone:
+/// a dial that runs again on a call already up would otherwise stack a second
+/// pair of rules that nothing takes out.
+///
+/// A rule added before one that cannot be added is taken back out again, so
+/// that a run that stopped half way leaves nothing behind.
 pub fn install(ep: u32) -> Result<String> {
     log(&format!(
         "install: asked to install on pipe of client {ep} ({}), for {WAN_RT_TABLE}",
@@ -429,7 +588,6 @@ pub fn install(ep: u32) -> Result<String> {
     ));
     let before = snapshot("before the rules");
     let ipa = Ipa::open().context("open the IPA's control device")?;
-    let mut said = Vec::new();
     for (client, named) in [(APPS_WAN_PROD, "APPS_WAN_PROD"), (APPS_WAN_CONS, "APPS_WAN_CONS"), (Q6_WAN_PROD, "Q6_WAN_PROD")] {
         let line = match ipa.pipe_of(client) {
             Ok(pipe) if pipe >= 0 => format!("{named} ({client}) is pipe {pipe}"),
@@ -437,7 +595,6 @@ pub fn install(ep: u32) -> Result<String> {
             Err(e) => format!("{named} ({client}) could not be asked: {e:#}"),
         };
         log(&line);
-        said.push(line);
     }
     let v4 = ipa
         .rt_tbl(V4, WAN_RT_TABLE)
@@ -448,32 +605,70 @@ pub fn install(ep: u32) -> Result<String> {
         .context("look up the v6 default WAN routing table")?;
     log(&format!("{WAN_RT_TABLE} for v6 is handle {v6}"));
 
-    let added = ipa
-        .add_flt(V4, ep, v4)
-        .context("add the v4 catch-all rule")?;
-    log(&format!("the v4 rule is handle {added}, on pipe of client {ep} ({}), handing everything to {v4}", client(ep)));
-    let added6 = match ipa.add_flt(V6, ep, v6) {
-        Ok(handle) => {
-            log(&format!("the v6 rule is handle {handle}, on pipe of client {ep} ({}), handing everything to {v6}", client(ep)));
-            handle
-        }
-        Err(e) => {
-            let back = match ipa.del_flt(V4, added) {
-                Ok(()) => format!("the v4 rule {added} was taken back out"),
-                Err(e) => format!("the v4 rule {added} could not be taken back out: {e:#}"),
-            };
-            log(&back);
-            let _ = ipa.put_rt_tbl(v4);
-            let _ = ipa.put_rt_tbl(v6);
-            snapshot("after the rules");
-            return Err(e).context(format!("add the v6 catch-all rule, with {back}"));
-        }
+    let found = rules_in_hw(&[v4, v6]);
+    let (in_hw, there) = match &found {
+        Ok(counts) => (
+            format!(
+                "rules in HW = {} ({} naming handle {v4}, {} naming handle {v6})",
+                counts.iter().sum::<usize>(),
+                counts[0],
+                counts[1]
+            ),
+            [counts[0] > 0, counts[1] > 0],
+        ),
+        // A reading that could not be taken is not a table without rules, so
+        // the rules are sent as they were before this reading existed.
+        Err(e) => (format!("rules in HW = not read ({e:#})"), [false, false]),
     };
+    log(&format!(
+        "{in_hw}, in {FILTER_TABLE} for {WAN_RT_TABLE} on the pipe of client {ep} ({}), before the rules are added",
+        client(ep)
+    ));
+
+    let mut placed = [String::new(), String::new()];
+    let mut added: Vec<(u32, u32)> = Vec::new();
+    for (at, (ip, hdl)) in [(V4, v4), (V6, v6)].into_iter().enumerate() {
+        if there[at] {
+            let line = format!("the {} rule is in the hardware already, so none is added", family(ip));
+            log(&line);
+            placed[at] = String::from("in the hardware already");
+            continue;
+        }
+        match ipa.add_flt(ip, ep, hdl) {
+            Ok(handle) => {
+                log(&format!("the {} rule is handle {handle}, on pipe of client {ep} ({}), handing everything to {hdl}", family(ip), client(ep)));
+                placed[at] = handle.to_string();
+                added.push((ip, handle));
+            }
+            Err(e) => {
+                let mut back = Vec::new();
+                for (taken, handle) in &added {
+                    back.push(match ipa.del_flt(*taken, *handle) {
+                        Ok(()) => format!("the {} rule {handle} was taken back out", family(*taken)),
+                        Err(e) => format!("the {} rule {handle} could not be taken back out: {e:#}", family(*taken)),
+                    });
+                }
+                for line in &back {
+                    log(line);
+                }
+                for (family_ip, hdl) in [(V4, v4), (V6, v6)] {
+                    let _ = ipa.put_rt_tbl(family_ip, WAN_RT_TABLE, hdl);
+                }
+                snapshot("after the rules");
+                let back = if back.is_empty() {
+                    String::from("nothing of this run's own was added")
+                } else {
+                    back.join("; ")
+                };
+                return Err(e).context(format!("add the {} catch-all rule, with {back}", family(ip)));
+            }
+        }
+    }
     // The rules hold a count of their own on the table they name, so the
     // count this lookup took is given back here rather than held to the end
     // of the process.
     for (ip, hdl) in [(V4, v4), (V6, v6)] {
-        if let Err(e) = ipa.put_rt_tbl(hdl) {
+        if let Err(e) = ipa.put_rt_tbl(ip, WAN_RT_TABLE, hdl) {
             log(&format!("the {} lookup of {hdl} was not given back: {e:#}", family(ip)));
         }
     }
@@ -481,8 +676,10 @@ pub fn install(ep: u32) -> Result<String> {
     // whether anything but this run's own rules moved.
     snapshot("after the rules");
     Ok(format!(
-        "{WAN_RT_TABLE} is {v4} for v4 and {v6} for v6; on the pipe of client {ep} ({}) the rules are {added} for v4 and {added6} for v6; {before}",
-        client(ep)
+        "{WAN_RT_TABLE} is {v4} for v4 and {v6} for v6; {in_hw}; on the pipe of client {ep} ({}) the v4 rule is {} and the v6 rule is {}; {before}",
+        client(ep),
+        placed[0],
+        placed[1]
     ))
 }
 
@@ -617,5 +814,51 @@ mod tests {
         assert!(rule.eq_attrib.words.iter().all(|word| *word == 0));
         assert_eq!(rule.eq_attrib_type, 0);
         assert_eq!(rule.hashable, 0);
+    }
+
+    /// A table is named by its family, its name and its handle in one message,
+    /// and that message is what a lookup and a release are both sent as: the
+    /// driver finds the table by name, so a release carrying less than a
+    /// lookup does reads the rest of the message out of whatever follows it.
+    #[test]
+    fn a_table_is_named_the_same_way_where_it_is_asked_for_and_given_back() {
+        let asked = GetRtTbl::new(V4, WAN_RT_TABLE, 9).expect("the table's name is not too long");
+        assert_eq!(std::mem::size_of_val(&asked), 40);
+        assert_eq!(asked.ip, V4);
+        assert_eq!(asked.hdl, 9);
+        assert_eq!(&asked.name[..WAN_RT_TABLE.len()], WAN_RT_TABLE.as_bytes());
+        assert!(asked.name[WAN_RT_TABLE.len()..].iter().all(|byte| *byte == 0), "the name is padded to the field's own length");
+        assert!(GetRtTbl::new(V4, &"n".repeat(IPA_RESOURCE_NAME_MAX), 0).is_err(), "a name that does not fit is refused rather than cut");
+    }
+
+    /// The rules a dump holds are counted by the table each one names, which
+    /// is what says whether this side's rules are in the hardware at all.
+    #[test]
+    fn a_dumped_table_is_read_for_the_handle_each_of_its_rules_names() {
+        let dumped: Vec<String> = [
+            "[  100.000000] IPA_FLT_TBL_START",
+            "[  100.000000] rule_hdl 0x5",
+            "[  100.000000] rt_tbl_hdl 0x3",
+            "[  100.000000] rule_hdl 0x6",
+            "[  100.000000] rt_tbl_hdl=4",
+            "[  100.000000] rule_hdl 0x7",
+            "[  100.000000] RT_TBL_HDL: 0x3",
+            "[  100.000000] rule_hdl 0x8",
+            "[  100.000000] rt_tbl_hdl 0x0",
+            "[  100.000000] IPA_FLT_TBL_END",
+        ]
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect();
+        assert_eq!(rt_tbl_handles(&dumped), [3, 4, 3, 0], "a rule's handle is read however the dump writes it, and a rule naming no table is counted as naming none");
+    }
+
+    #[test]
+    fn the_value_of_a_field_is_the_first_number_after_its_name() {
+        assert_eq!(number_after(" 0x3\n"), Some(3));
+        assert_eq!(number_after("\t0X1f "), Some(31));
+        assert_eq!(number_after(": 12"), Some(12));
+        assert_eq!(number_after("=0"), Some(0));
+        assert_eq!(number_after(" the rest of the line"), None, "a field with no number after it names no table");
     }
 }
