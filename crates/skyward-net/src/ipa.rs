@@ -315,6 +315,26 @@ impl GetRtTbl {
 /// which changes nothing about the rules pointing at the table.
 static NOT_RELEASABLE: AtomicBool = AtomicBool::new(false);
 
+/// A rule the driver did not take, held as the driver said it: the errno
+/// where the refusal came with one, and the words of the refusal either way.
+struct Refused {
+    errno: Option<i32>,
+    said: String,
+}
+
+impl Refused {
+    /// The answer a probe's row says for it: the errno as the number itself
+    /// where the refusal came with one, and the words of the refusal where it
+    /// did not — a rule the driver read and answered about carries no errno,
+    /// and saying `errno=0` for that would be a reading of nothing.
+    fn probe_said(&self) -> String {
+        match self.errno {
+            Some(value) => format!("refused errno={value} {}", errno(Some(value))),
+            None => format!("refused errno=none, {}", self.said),
+        }
+    }
+}
+
 /// The driver's control device, held open for as long as its tables are being
 /// asked about.
 pub struct Ipa {
@@ -420,6 +440,19 @@ impl Ipa {
     /// a return value of zero behind it. So the status is read, and a rule
     /// with no handle is a rule that is not there.
     pub fn add_flt(&self, ip: u32, ep: u32, rt_tbl_hdl: u32) -> Result<u32> {
+        self.try_add_flt(ip, ep, rt_tbl_hdl)
+            .map_err(|refused| anyhow!("the {} rule for pipe {ep} {}", family(ip), refused.said))
+    }
+
+    /// The same add, answered with what the driver said rather than with a
+    /// message built around it: the errno where the refusal came with one,
+    /// and the words of the refusal either way.
+    ///
+    /// The probe needs the errno as the number itself, since a line of its
+    /// table says `errno=22` rather than only the name the kernel gives it,
+    /// and a refusal the driver read and answered about carries no errno at
+    /// all — which is said as it is rather than as a zero.
+    fn try_add_flt(&self, ip: u32, ep: u32, rt_tbl_hdl: u32) -> std::result::Result<u32, Refused> {
         let mut asked = AddFltRule {
             commit: 1,
             ip,
@@ -439,29 +472,32 @@ impl Ipa {
         let rule = asked.rules[0];
         let error = std::io::Error::last_os_error();
         if answered < 0 {
-            bail!(
-                "the {} rule for pipe {ep} was refused: the driver answered {answered}, {error} ({})",
-                family(ip),
-                errno(error.raw_os_error())
-            );
+            return Err(Refused {
+                errno: error.raw_os_error(),
+                said: format!(
+                    "was refused: the driver answered {answered}, {error} ({})",
+                    errno(error.raw_os_error())
+                ),
+            });
         }
-        ensure!(
-            asked.num_rules == 1,
-            "the {} rule for pipe {ep} was answered with {} rules in place of the one sent",
-            family(ip),
-            asked.num_rules
-        );
-        ensure!(
-            rule.status == 0,
-            "the {} rule for pipe {ep} was not added: its own status is {}",
-            family(ip),
-            rule.status
-        );
-        ensure!(
-            rule.flt_rule_hdl != 0,
-            "the {} rule for pipe {ep} was answered as added but was given no handle",
-            family(ip)
-        );
+        if asked.num_rules != 1 {
+            return Err(Refused {
+                errno: None,
+                said: format!("was answered with {} rules in place of the one sent", asked.num_rules),
+            });
+        }
+        if rule.status != 0 {
+            return Err(Refused {
+                errno: (rule.status < 0).then_some(-rule.status),
+                said: format!("was not added: its own status is {}", rule.status),
+            });
+        }
+        if rule.flt_rule_hdl == 0 {
+            return Err(Refused {
+                errno: None,
+                said: String::from("was answered as added but was given no handle"),
+            });
+        }
         Ok(rule.flt_rule_hdl)
     }
 
@@ -713,6 +749,14 @@ fn log(line: &str) {
     }
 }
 
+/// Say one line of a probe in both places a run is read from: the console,
+/// where the output of a run that is still going is grepped, and the kernel's
+/// log, where the output of a run that reset is read afterwards.
+fn say(line: &str) {
+    println!("{line}");
+    log(line);
+}
+
 /// Install the two rules the downlink needs, on the pipe of `ep`, and say
 /// what the driver answered.
 ///
@@ -855,6 +899,137 @@ pub fn install(named: Option<u32>) -> Result<String> {
         client(ep),
         placed[0],
         placed[1]
+    ))
+}
+
+/// One line of a probe's table, in the form a run's output is grepped by:
+/// the client, the pipe it holds, and what the driver answered for it.
+fn probe_row(client: u32, pipe: i32, answer: String) -> String {
+    format!("probe: client {client} pipe {pipe} {answer}")
+}
+
+/// What a reading of the filter table says on one line of a probe: how many
+/// rules it holds, which tables they name, and where they sit — or that it
+/// could not be read, which is a different answer from a table with none.
+fn reading_said(reading: &Result<FltReading>, pipes: &[u32]) -> String {
+    match reading {
+        Ok(found) => format!(
+            "{} rules, rt_tbl_idx: {}, per-ep: {}",
+            found.total,
+            found.histogram(),
+            found.per_ep(pipes)
+        ),
+        Err(e) => format!("a count that was not read ({e:#})"),
+    }
+}
+
+/// Try a v4 catch-all rule on the pipe of every client that holds one, say
+/// what the driver answered for each on a line of its own, and take back
+/// every rule that went in.
+///
+/// This guesses nothing about which pipe the downlink arrives on: it asks
+/// about every client [`probe_clients`] found and lets the driver answer each
+/// one in turn, because only the driver knows which of them are connected to
+/// hardware — and one dial has to try all of them, where a run that installs
+/// one rule can only ever be told about one.
+///
+/// Every rule that does go in is taken straight back out again. A catch-all
+/// left on a pipe would send everything arriving on it into the default WAN
+/// routing table, and on a pipe the apps send by that is the apps' own
+/// packets coming back at them; so a run ends with the table it found, and
+/// whatever cannot be taken out is said with the pipe it sits on rather than
+/// left unreported.
+///
+/// The count is read before the first rule and again after each one the
+/// driver took, since the rise between the two is what says the rule reached
+/// the hardware at all: an accepted ioctl with no rise in the count is a rule
+/// the driver said yes to and did not place. A count that cannot be read is
+/// said as unread rather than as a table that held nothing.
+pub fn probe_rules() -> Result<String> {
+    let ipa = Ipa::open().context("open the IPA's control device")?;
+    let found = probe_clients(&ipa);
+    if found.is_empty() {
+        let said = String::from("no client holds a pipe, so no rule was tried on any");
+        say(&said);
+        return Ok(said);
+    }
+    let pipes: Vec<u32> = found.iter().filter_map(|(_, pipe)| u32::try_from(*pipe).ok()).collect();
+    let v4 = ipa
+        .rt_tbl(V4, WAN_RT_TABLE)
+        .context("look up the v4 default WAN routing table")?;
+    say(&format!(
+        "probe: {WAN_RT_TABLE} for v4 is handle {v4}, and one rule is tried on each of the {} clients holding a pipe",
+        found.len()
+    ));
+    let baseline = filter_reading();
+    // What the next add is counted against. It moves only where a rule this
+    // probe put in could not be taken back out, so a later add is not counted
+    // against a table that already holds an earlier one's rule.
+    let mut expected = baseline.as_ref().ok().map(|reading| reading.total);
+    say(&format!("probe: before any rule: {}", reading_said(&baseline, &pipes)));
+
+    let mut took = 0usize;
+    let mut turned = 0usize;
+    let mut taken_back = 0usize;
+    let mut left: Vec<(u32, i32, u32, String)> = Vec::new();
+    for (client, pipe) in &found {
+        let answer = match ipa.try_add_flt(V4, *client, v4) {
+            Ok(handle) => {
+                took += 1;
+                let after = filter_reading();
+                let delta = match (&after, &expected) {
+                    (Ok(now), Some(was)) => Some(now.total as i64 - *was as i64),
+                    _ => None,
+                };
+                let word = match ipa.del_flt(V4, handle) {
+                    Ok(()) => {
+                        taken_back += 1;
+                        String::from("removed")
+                    }
+                    Err(e) => {
+                        // The rule stayed, so the table now holds it: what
+                        // this reading showed is what the next add is counted
+                        // against, rather than a count from before it went in.
+                        expected = after.as_ref().ok().map(|now| now.total);
+                        left.push((*client, *pipe, handle, format!("{e:#}")));
+                        String::from("NOT REMOVED")
+                    }
+                };
+                format!(
+                    "accepted handle={handle} delta={} {word}",
+                    delta.map_or_else(|| String::from("unread"), |value| value.to_string())
+                )
+            }
+            Err(refused) => {
+                turned += 1;
+                refused.probe_said()
+            }
+        };
+        say(&probe_row(*client, *pipe, answer));
+    }
+    if let Err(e) = ipa.put_rt_tbl(V4, WAN_RT_TABLE, v4) {
+        say(&format!("probe: the {WAN_RT_TABLE} lookup of {v4} was not given back: {e:#}"));
+    }
+
+    for (client, pipe, handle, why) in &left {
+        say(&format!(
+            "probe: residual: pipe {pipe} of client {client} still holds the rule {handle} ({why}); that pipe is one the driver took a rule for, and it is left there rather than pretended away"
+        ));
+    }
+    if left.is_empty() {
+        say("probe: residual: none, every rule this probe put in was taken back out");
+    }
+    let after_all = filter_reading();
+    say(&format!(
+        "probe: after every rule was tried: {}",
+        reading_said(&after_all, &pipes)
+    ));
+    Ok(format!(
+        "tried the {} clients holding a pipe: {took} took a v4 rule, {turned} were refused; {taken_back} rules taken back out and {} left in; before {}, now {}",
+        found.len(),
+        left.len(),
+        reading_said(&baseline, &pipes),
+        reading_said(&after_all, &pipes),
     ))
 }
 
@@ -1126,5 +1301,30 @@ mod tests {
         assert_eq!(number_after(": 12"), Some(12));
         assert_eq!(number_after("=0"), Some(0));
         assert_eq!(number_after(" the rest of the line"), None, "a field with no number after it names no table");
+    }
+
+    /// A probe's row is the line a run's output is grepped by: the client,
+    /// the pipe it holds, and what the driver answered — with the errno as
+    /// the number itself where there is one, and as none where the driver
+    /// answered about the rule rather than refusing the request.
+    #[test]
+    fn a_probe_row_says_the_client_the_pipe_and_the_errno() {
+        let refused = Refused {
+            errno: Some(22),
+            said: String::from("was refused: the driver answered -1, Invalid argument (os error 22) (EINVAL)"),
+        };
+        assert_eq!(probe_row(53, 22, refused.probe_said()), "probe: client 53 pipe 22 refused errno=22 EINVAL");
+        let answered = Refused {
+            errno: None,
+            said: String::from("was not added: its own status is 5"),
+        };
+        assert_eq!(
+            probe_row(52, 12, answered.probe_said()),
+            "probe: client 52 pipe 12 refused errno=none, was not added: its own status is 5"
+        );
+        assert_eq!(
+            probe_row(52, 12, String::from("accepted handle=9 delta=1 removed")),
+            "probe: client 52 pipe 12 accepted handle=9 delta=1 removed"
+        );
     }
 }

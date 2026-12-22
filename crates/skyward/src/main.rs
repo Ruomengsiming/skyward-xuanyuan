@@ -223,6 +223,13 @@ enum Cmd {
         /// default one is not the pipe this phone's downlink arrives on.
         #[arg(long, value_name = "CLIENT")]
         flt_ep: Option<u32>,
+        /// Once the call is up, try a v4 rule on the pipe of every client the
+        /// driver says holds one and say what each answer was, taking the
+        /// rules back out again: the one reading that finds which pipes are
+        /// connected without guessing at any of them. It changes nothing this
+        /// run does without it.
+        #[arg(long, requires = "dial")]
+        flt_probe: bool,
         /// The APN to dial with, where the card's own is not to be read from
         /// the modem.
         #[arg(long)]
@@ -428,7 +435,7 @@ fn main() -> Result<()> {
             haptics::probe(&haptics, position, ticks)
         }
         #[cfg(target_os = "android")]
-        Cmd::Cellular { config, probe, dial, status, flt_only, flt_ep, apn, subscription, pin_file } => {
+        Cmd::Cellular { config, probe, dial, status, flt_only, flt_ep, flt_probe, apn, subscription, pin_file } => {
             let device = DeviceConfig::load(&config)?;
             let modem = device.modem.as_ref().context("the configuration describes no modem")?;
             // The link whose carrier decides who holds the resolver: while a
@@ -439,7 +446,7 @@ fn main() -> Result<()> {
             } else if flt_only {
                 cellular::flt_only(flt_ep.or_else(skyward_net::ipa::flt_ep))
             } else if dial {
-                cellular::dial(modem, wifi, apn.as_deref(), subscription, pin_file.as_deref())
+                cellular::dial(modem, wifi, apn.as_deref(), subscription, pin_file.as_deref(), flt_probe)
             } else if probe {
                 cellular::probe(modem)
             } else {

@@ -253,17 +253,27 @@ pub fn probe(modem: &Modem) -> Result<()> {
 /// two cards has two, and the APN follows the one the call is bound to.
 /// `pin` is the file the card's PIN is read from, where the card wants one:
 /// without it a card that wants its PIN is said as it is and nothing more.
+/// `flt_probe` says whether the probe that tries a rule on every pipe a client
+/// holds is run once the call is up; without it this run is the one it has
+/// always been, and installs only its own rules.
 ///
 /// However this ends, it says last what it left running: a run that ends with
 /// the modem's storage gone is one the phone resets a few seconds later, and
 /// that line is the one a rawdump of the reset is read against.
-pub fn dial(modem: &Modem, wifi: Option<&str>, apn: Option<&str>, subscription: u32, pin: Option<&Path>) -> Result<()> {
-    let done = dialing(modem, wifi, apn, subscription, pin);
+pub fn dial(
+    modem: &Modem,
+    wifi: Option<&str>,
+    apn: Option<&str>,
+    subscription: u32,
+    pin: Option<&Path>,
+    flt_probe: bool,
+) -> Result<()> {
+    let done = dialing(modem, wifi, apn, subscription, pin, flt_probe);
     helpers(modem);
     done
 }
 
-fn dialing(modem: &Modem, wifi: Option<&str>, apn: Option<&str>, subscription: u32, pin: Option<&Path>) -> Result<()> {
+fn dialing(modem: &Modem, wifi: Option<&str>, apn: Option<&str>, subscription: u32, pin: Option<&Path>, flt_probe: bool) -> Result<()> {
     // The first line of the run, and the one that says which run the lines
     // after it belong to where the phone resets before the last of them.
     told(&format!(
@@ -323,6 +333,16 @@ fn dialing(modem: &Modem, wifi: Option<&str>, apn: Option<&str>, subscription: u
     step("address", || address(&settings))?;
     step("ipa", || programme(channel.link))?;
     step("route", || route(&settings))?;
+    // The probe a run asked for, where it asked for one: every client that
+    // holds a pipe is tried in turn, now that the call is up and before this
+    // run's own rules go in, so that what the rules below are counted against
+    // is the table as the probe left it — which is the table as it was found,
+    // where the probe took its own rules back out. A probe that cannot run
+    // says so and leaves the dial to carry on: it is a reading, and a run
+    // whose reading failed still has a call to finish.
+    if flt_probe && step("ipa-flt-probe", flt_probe_rules).is_err() {
+        told("ipa-flt-probe: the dial carries on without the probe's answer");
+    }
     // The rules the downlink needs in the IPA's own filter table, which the
     // kernel never writes and which nothing else here writes either. They go
     // in after the route so that a call that cannot be reached is already
@@ -3036,6 +3056,19 @@ fn flt() -> Result<String> {
     // would otherwise have no table to read back.
     let _ = mount_debugfs();
     ipa::install(ipa::flt_ep())
+}
+
+/// Try a v4 rule on the pipe of every client the driver says holds one, and
+/// say what each answer was — the reading [`ipa::probe_rules`] takes, for a
+/// run that asked for it with `--flt-probe`.
+///
+/// It guesses no pipe of its own and takes back what it puts in, so the rules
+/// the run installs afterwards are counted against the table it found.
+fn flt_probe_rules() -> Result<String> {
+    // Same as above: the counts are dumped from under debugfs, which the
+    // bring-up above mounts.
+    let _ = mount_debugfs();
+    ipa::probe_rules()
 }
 
 /// Only write those two rules, for a phone whose call is already up: it asks
