@@ -288,8 +288,12 @@ fn dialing(modem: &Modem, wifi: Option<&str>, apn: Option<&str>, subscription: u
         Some(path) => Some(step("pin", || read_pin(path))?),
         None => None,
     };
-    step("sim", || sim(&services, subscription, pin.as_ref()))?;
-    step("subscription", || bind(&services, subscription))?;
+    let chosen = step("sim", || sim(&services, subscription, pin.as_ref()))?;
+    // The bind follows the card the call actually went on: where `sim` had to
+    // take the other slot because the bound card was not up, a bind to the
+    // card the call was bound to would put the data path on a card no call
+    // rides on.
+    step("subscription", || bind(&services, chosen.subscription))?;
     // The gate the whole dial hangs on. A call started before the modem is
     // registered with its packet domain attached is refused by nothing this
     // side can see — the modem's own firmware asserts on it, and this
@@ -1948,32 +1952,102 @@ struct Card {
     universal: bool,
 }
 
-/// Read the cards' own state, and stop where the one the call is bound to
-/// will not serve the network.
+/// What `sim` found: the line said of the cards, and the card the call goes on.
+#[derive(Debug)]
+struct Sim {
+    /// The line said of the cards, as the run logs it.
+    said: String,
+    /// The card the call is put on: the one it was bound to, or the other
+    /// where the bound one is not up and the other one is ready.
+    subscription: u32,
+}
+impl std::fmt::Display for Sim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.said)
+    }
+}
+/// What one look at the cards says of the card the call goes on.
+enum Pick<'a> {
+    /// A card that is ready, and the one the call is put on.
+    Ready(&'a Card),
+    /// The card the call is bound to wants its PIN entered.
+    Pin(&'a Card),
+    /// The card the call is bound to wants its PUK.
+    Puk,
+    /// The card the call is bound to is blocked.
+    Blocked,
+    /// No card will serve the call yet; the look after this one may find one.
+    Wait,
+}
+/// The card one look at the cards puts the call on.
+///
+/// The bound card is taken wherever that card will serve the call, and the
+/// other card only where the bound one is not up yet: two ready cards leave
+/// the call on the one it was bound to. A card that wants a PIN, a PUK, or
+/// that is blocked is never taken — those are the bound card's own to answer,
+/// and the call does not go on a card whose PIN has not been entered.
+fn picked(cards: &[Card], bound: u8) -> Pick<'_> {
+    let this = cards.iter().find(|card| card.slot == bound);
+    match this {
+        Some(card) if card.state == "ready" => Pick::Ready(card),
+        Some(card) if card.state == "pin_required" => Pick::Pin(card),
+        Some(card) if card.state == "puk_required" => Pick::Puk,
+        Some(card) if card.state == "blocked" => Pick::Blocked,
+        // The bound card is not up yet — still initializing, absent from the
+        // status, or in a state this phone's modem has not named. The other
+        // card, where it is ready, is what the call goes on rather than a wait
+        // for a card that may take the whole budget.
+        _ => match cards.iter().find(|card| card.slot != bound && card.state == "ready") {
+            Some(other) => Pick::Ready(other),
+            None => Pick::Wait,
+        },
+    }
+}
+/// Read the cards' own state, and stop where no card will serve the network.
 ///
 /// The PIN is entered only where a file named one: a wrong PIN is counted
 /// against the card by the phone's own system, and a recovery that guesses it
 /// takes tries away from the card's owner. The card in the other slot is said
 /// as it is and does not stop the call, which is bound to one card alone.
 ///
-/// The cards are read until the one the call is bound to is ready, and not
-/// once: a modem this run has just started answers `initializing` for as long
-/// as its own card work takes, which the first run of this step read as the
-/// card's answer and stopped on. What the wait goes through is the card
-/// coming up; what ends it early is a state only the card's owner can change
-/// — a PIN it wants, a PUK, or a card that is blocked — and a wait that runs
-/// out says both slots and every look it took.
-fn sim(services: &Services, subscription: u32, pin: Option<&Pin>) -> Result<String> {
+/// The cards are read until one is ready, and not once: a modem this run has
+/// just started answers `initializing` for as long as its own card work takes,
+/// which the first run of this step read as the card's answer and stopped on.
+/// What the wait goes through is a card coming up; what ends it early is a
+/// state only the card's owner can change — a PIN it wants, a PUK, or a card
+/// that is blocked — and a wait that runs out says both slots and every look
+/// it took.
+///
+/// The card the call is bound to is the one it stays on wherever that card
+/// will serve the call. Where the bound card is not up yet and the other one
+/// is ready, the call goes on the other one rather than spend the whole wait
+/// on a card that may not come up in it. The switch is said in the answer and
+/// never silent, and the bind that follows takes the card named here.
+fn sim(services: &Services, subscription: u32, pin: Option<&Pin>) -> Result<Sim> {
+    watch(subscription, pin, SIM_READY, || card_status(services), |card, pin| unlock(services, card, pin))
+}
+/// Wait for a card that will serve the call, and say the one it put the call
+/// on: `subscription` is the card the call is bound to, `budget` is how long
+/// the wait may take, and the two closures are all this asks of the modem —
+/// the cards' own state, and the entry of a PIN where a card asked for one.
+/// They are what a test of this wait supplies instead of a phone.
+fn watch(
+    subscription: u32,
+    pin: Option<&Pin>,
+    budget: Duration,
+    mut status: impl FnMut() -> Result<Vec<Card>>,
+    mut enter: impl FnMut(&Card, &Pin) -> Result<u8>,
+) -> Result<Sim> {
     let slot = u8::try_from(subscription).with_context(|| format!("{subscription} is not a card's slot"))?;
     let started = Instant::now();
-    let until = started + SIM_READY;
+    let until = started + budget;
     let mut looks = 0u32;
     // What a PIN this run entered left, said with the answer: the tries are
     // the card's own count, and they are read after the entry and not before.
     let mut entered: Option<String> = None;
     loop {
         looks += 1;
-        let cards = match card_status(services) {
+        let cards = match status() {
             Ok(cards) => cards,
             // A status that cannot be read says nothing of the card: a modem
             // in the middle of its own reset answers none, and the look after
@@ -1992,16 +2066,25 @@ fn sim(services: &Services, subscription: u32, pin: Option<&Pin>) -> Result<Stri
             }
         };
         let said = cards_said(&cards);
-        let bound = cards.iter().find(|card| card.slot == slot);
-        match bound {
-            Some(card) if card.state == "ready" => {
+        match picked(&cards, slot) {
+            Pick::Ready(card) => {
                 let unlocked = match &entered {
                     Some(what) => format!("{what}; {said}"),
                     None => said,
                 };
-                return Ok(format!("{unlocked}; waited {} s", started.elapsed().as_secs()));
+                let waited = format!("{unlocked}; waited {} s", started.elapsed().as_secs());
+                let used = u32::from(card.slot);
+                // A call that went on the other card says so: the line the run
+                // logs and the bind that follows both name the card in use, and
+                // a switch nobody said is one the log cannot be read against.
+                let said = if used == subscription {
+                    waited
+                } else {
+                    format!("{waited}; the card is changed: the call goes on slot {used}, not the slot it was bound to ({slot})")
+                };
+                return Ok(Sim { said, subscription: used });
             }
-            Some(card) if card.state == "pin_required" => {
+            Pick::Pin(card) => {
                 let Some(pin) = pin else {
                     bail!(
                         "{said}: the card wants its PIN, and none is entered here — name its file with --pin-file, or unlock it in the system, then run this again"
@@ -2010,19 +2093,16 @@ fn sim(services: &Services, subscription: u32, pin: Option<&Pin>) -> Result<Stri
                 // Offered once, and only where the card asked for it: a second
                 // entry is a second try taken from the card's owner.
                 if entered.is_none() {
-                    entered = Some(format!("unlocked, {} tries left", unlock(services, card, pin)?));
+                    entered = Some(format!("unlocked, {} tries left", enter(card, pin)?));
                 }
             }
-            Some(card) if card.state == "puk_required" => {
-                bail!("{said}: the card wants its PUK, which only the system can take")
-            }
-            Some(card) if card.state == "blocked" => bail!("{said}: the card is blocked, and nothing here opens it"),
-            _ => told(&format!("sim: {looks} {said}; waited {} s", started.elapsed().as_secs())),
+            Pick::Puk => bail!("{said}: the card wants its PUK, which only the system can take"),
+            Pick::Blocked => bail!("{said}: the card is blocked, and nothing here opens it"),
+            Pick::Wait => told(&format!("sim: {looks} {said}; waited {} s", started.elapsed().as_secs())),
         }
         ensure!(
             Instant::now() < until,
-            "the card the call is bound to (slot {subscription}) is not ready in {} looks over {} s, so no data call is started: {said}",
-            looks,
+            "the card the call is bound to (slot {subscription}) is not ready in {looks} looks over {} s, and no other card is ready to take the call, so no data call is started: {said}",
             started.elapsed().as_secs()
         );
         std::thread::sleep(SIM_POLL);
@@ -3234,6 +3314,123 @@ mod tests {
         ];
         assert_eq!(cards_said(&cards), "slot 1 is initializing (0 tries); slot 2 is ready (3 tries)");
         assert_eq!(cards_said(&[]), "the card status names no card: nothing is in the phone");
+    }
+    #[test]
+    fn the_card_the_call_is_bound_to_is_used_where_it_is_ready() {
+        let found = watch(
+            1,
+            None,
+            SIM_READY,
+            || {
+                Ok(vec![
+                    Card { slot: 1, state: "ready", retries: 3, universal: false },
+                    Card { slot: 2, state: "ready", retries: 3, universal: false },
+                ])
+            },
+            |_, _| Ok(0),
+        )
+        .expect("both cards are ready");
+        assert_eq!(found.subscription, 1, "two ready cards leave the call on the one it was bound to");
+        assert!(!found.said.contains("the card is changed"), "nothing was changed: {}", found.said);
+    }
+    #[test]
+    fn the_other_card_takes_the_call_where_the_bound_one_is_not_up() {
+        let found = watch(
+            1,
+            None,
+            SIM_READY,
+            || {
+                Ok(vec![
+                    Card { slot: 1, state: "initializing", retries: 0, universal: false },
+                    Card { slot: 2, state: "ready", retries: 3, universal: false },
+                ])
+            },
+            |_, _| Ok(0),
+        )
+        .expect("the other card is ready");
+        assert_eq!(found.subscription, 2, "the call goes on the card that is ready");
+        assert!(found.said.contains("the card is changed"), "the switch is said and not silent: {}", found.said);
+        assert!(found.said.contains("slot 2"), "the card in use is named: {}", found.said);
+    }
+    #[test]
+    fn a_wait_with_no_card_ready_runs_out_and_says_both_slots() {
+        let failed = watch(
+            2,
+            None,
+            Duration::ZERO,
+            || {
+                Ok(vec![
+                    Card { slot: 1, state: "initializing", retries: 0, universal: false },
+                    Card { slot: 2, state: "initializing", retries: 0, universal: false },
+                ])
+            },
+            |_, _| Ok(0),
+        )
+        .expect_err("neither card is ready");
+        let said = format!("{failed:#}");
+        assert!(said.contains("slot 2"), "the card the call waited on is named: {said}");
+        assert!(said.contains("no other card is ready"), "the other card is said too: {said}");
+        assert!(said.contains("slot 1 is initializing"), "both slots are said as they are: {said}");
+    }
+    #[test]
+    fn a_card_that_wants_its_pin_is_never_put_on_the_call() {
+        // The bound card wants its PIN and none is entered here: the run stops
+        // rather than go on the other card, which is ready.
+        let failed = watch(
+            1,
+            None,
+            SIM_READY,
+            || {
+                Ok(vec![
+                    Card { slot: 1, state: "pin_required", retries: 3, universal: false },
+                    Card { slot: 2, state: "ready", retries: 3, universal: false },
+                ])
+            },
+            |_, _| Ok(0),
+        )
+        .expect_err("the bound card wants its PIN");
+        assert!(format!("{failed:#}").contains("wants its PIN"), "{failed:#}");
+
+        // The other card wants its PIN: a card that is not ready is not taken
+        // in its place either, and the wait runs out instead.
+        let failed = watch(
+            1,
+            None,
+            Duration::ZERO,
+            || {
+                Ok(vec![
+                    Card { slot: 1, state: "initializing", retries: 0, universal: false },
+                    Card { slot: 2, state: "pin_required", retries: 3, universal: false },
+                ])
+            },
+            |_, _| Ok(0),
+        )
+        .expect_err("the other card wants its PIN");
+        let said = format!("{failed:#}");
+        assert!(!said.contains("the card is changed"), "no card was taken: {said}");
+        assert!(said.contains("slot 2 is pin_required"), "the card is said as it is: {said}");
+    }
+    #[test]
+    fn a_card_that_wants_its_puk_or_is_blocked_stops_the_call() {
+        for state in ["puk_required", "blocked"] {
+            let failed = watch(
+                1,
+                None,
+                SIM_READY,
+                || {
+                    Ok(vec![
+                        Card { slot: 1, state, retries: 0, universal: false },
+                        Card { slot: 2, state: "ready", retries: 3, universal: false },
+                    ])
+                },
+                |_, _| Ok(0),
+            )
+            .expect_err("the bound card will not serve the call");
+            let said = format!("{failed:#}");
+            let want = if state == "puk_required" { "wants its PUK" } else { "is blocked" };
+            assert!(said.contains(want), "{said}");
+            assert!(!said.contains("the card is changed"), "{said}");
+        }
     }
 
     #[test]
