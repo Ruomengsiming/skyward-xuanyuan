@@ -1942,6 +1942,47 @@ fn refused(what: &str, reply: &[u8]) -> anyhow::Error {
     }
 }
 
+/// Say one reply packet whole: the packet as one line, what its result TLV
+/// says, then every TLV it carries with its bytes.
+///
+/// A reply the modem accepts without acting on it reads as nothing at all on
+/// this side, so the ids it names back and the code it gave are the only way
+/// to tell a request that was carried out from one that was taken and
+/// dropped. It is said here rather than left in the step's own line because
+/// the step's line is one line, and this is the packet.
+fn told_reply(what: &str, reply: &[u8]) {
+    told(&format!("{what} reply: {}", qmi::described(reply)));
+    told(&format!("{what} reply says: {}", qmi::verdict(qmi::body(reply))));
+    for (tag, value) in qmi::tlvs(qmi::body(reply)) {
+        let mut line = format!("{what} reply {tag:#04x}: {}", hex::encode(&value));
+        // The result TLV is a result and a code rather than one word, so it is
+        // left to the verdict said above.
+        let word = if tag == 0x02 { None } else { value.get(..4).and_then(|head| <[u8; 4]>::try_from(head).ok()) };
+        if let Some(word) = word {
+            line.push_str(&format!(" = {}", u32::from_le_bytes(word)));
+        }
+        told(&line);
+    }
+}
+
+/// Send one QMI request, say the whole reply as it came, and give its body:
+/// what `ask` gives, with the packet said on the way.
+fn ask_told(
+    c: &mut Client<'_>,
+    ep: Endpoint,
+    msg_id: u16,
+    body: &[u8],
+    timeout: Duration,
+    what: &str,
+) -> Result<Vec<u8>> {
+    let reply = sent(c, ep, msg_id, body, timeout)?;
+    told_reply(what, &reply);
+    match said(&reply) {
+        qmi::Outcome::Done => Ok(qmi::body(&reply).to_vec()),
+        _ => Err(refused(what, &reply)),
+    }
+}
+
 /// One card, as UIM's card status describes it.
 struct Card {
     slot: u8,
@@ -2944,9 +2985,27 @@ fn data_port(services: &Services, channel: &Channel) -> Result<String> {
     }
     let mut body = Vec::new();
     tlv(&mut body, 0x11, &port);
-    ask(&mut c, dpm, 0x0020, &body, CALL).context("DPM OpenDataPort")?;
+    // What is sent is unchanged; only the reply is kept rather than dropped.
+    // The port id the modem names back is the one reading that tells a port it
+    // opened from one it took and made no mapping for, which from this side is
+    // a call with an uplink and no downlink.
+    let reply = ask_told(&mut c, dpm, 0x0020, &body, CALL, "DPM OpenDataPort").context("DPM OpenDataPort")?;
+    let named = match field(&reply, 0x10) {
+        Some(id) => match id.get(..4).and_then(|head| <[u8; 4]>::try_from(head).ok()) {
+            Some(word) => {
+                let port_id = u32::from_le_bytes(word);
+                format!(
+                    "port {port_id} back, which is {} the endpoint {} asked for",
+                    if port_id == channel.endpoint { "the same as" } else { "not" },
+                    channel.endpoint
+                )
+            }
+            None => format!("{} back, {}B, which is not a port id", hex::encode(&id), id.len()),
+        },
+        None => String::from("no port id at all"),
+    };
     Ok(format!(
-        "the port is open on endpoint {} with pipes {}/{}",
+        "the port is open on endpoint {} with pipes {}/{}, and the modem names {named}",
         channel.endpoint, channel.pipes.0, channel.pipes.1
     ))
 }
@@ -2986,7 +3045,32 @@ fn data_format(services: &Services, channel: &Channel) -> Result<String> {
             "the modem took another data format than the one asked for: {tag:#04x} is {held:?}, not {wanted}"
         );
     }
-    Ok(format!("the port takes {MAX_DATAGRAMS} datagrams of {MAX_SIZE} bytes at most, aggregated"))
+    // The link layer protocol went out as `0x00` — the value the phone's own
+    // system sends — and was never read back: a modem holding another one
+    // carries packets this side cannot read, and a downlink that never arrives
+    // is what that looks like from here. So the format is read back rather
+    // than assumed, and what is sent is left exactly as it was.
+    //
+    // A readback that cannot be read is said and not fatal: the call is the
+    // thing being dialed, and a modem that answers nothing here still carries
+    // the uplink this run has today.
+    let link = match sent(&mut c, wda, 0x0021, &[], CALL) {
+        Ok(reply) => {
+            told_reply("WDA GetDataFormat", &reply);
+            match field(qmi::body(&reply), 0x10).and_then(|value| value.first().copied()) {
+                Some(0x00) => String::from("0x00, unknown"),
+                Some(0x01) => String::from("0x01, 802.3"),
+                Some(0x02) => String::from("0x02, 802.11"),
+                Some(0x04) => String::from("0x04, 802.3 and 802.11"),
+                Some(other) => format!("{other:#04x}, which this does not know"),
+                None => String::from("no link layer protocol named at all"),
+            }
+        }
+        Err(e) => format!("not read back ({e:#})"),
+    };
+    Ok(format!(
+        "the port takes {MAX_DATAGRAMS} datagrams of {MAX_SIZE} bytes at most, aggregated; read back, its link layer protocol is {link}"
+    ))
 }
 
 /// Bind the call's mux to the IPA endpoint.
@@ -3204,6 +3288,11 @@ fn ipa_stats(label: &str) -> Result<String> {
         .map(|(name, value)| format!("{name}={value}"))
         .collect();
     let handshake = handshake();
+    println!(
+        "ipa-stats {label}: the kernel log holds {} line(s) naming the handshake, searched for {}",
+        handshake.len(),
+        HANDSHAKE_WORDS.join(", ")
+    );
     for line in &handshake {
         println!("ipa-stats {label}: the kernel log says: {line}");
     }
@@ -3218,8 +3307,14 @@ fn ipa_stats(label: &str) -> Result<String> {
         if watched.is_empty() { String::from("no reading this knows") } else { watched.join(" ") }
     );
     said.push_str(&match handshake.last() {
-        Some(line) => format!("; the kernel log's last word on the modem's handshake: {line}"),
-        None => String::from("; the kernel log says nothing of the modem's handshake with the driver"),
+        Some(line) => format!(
+            "; the kernel log's {} line(s) on the modem's handshake end: {line}",
+            handshake.len()
+        ),
+        None => format!(
+            "; the kernel log says nothing of the modem's handshake with the driver, over {} word(s) of it",
+            HANDSHAKE_WORDS.len()
+        ),
     });
     Ok(said)
 }
@@ -3233,11 +3328,36 @@ fn is_watched(name: &str) -> bool {
         .any(|word| lower.contains(word))
 }
 
-/// The lines the kernel wrote of the modem's handshake with the IPA driver:
-/// the indication the driver sends the modem of the pipes it made, and the
-/// rule count the modem sets on the driver, which is the gate a downlink
-/// waits behind. A handshake that never happened leaves nothing here at all,
-/// which is itself the finding.
+/// The words the kernel writes when the modem and the driver handshake: the
+/// indication the driver sends the modem of the pipes it made, the rule count
+/// the modem sets on the driver — the gate a downlink waits behind — and the
+/// rest of what that exchange is said of, from the IPA's own micro-controller
+/// down to the ring the downlink is read off.
+///
+/// The list is read widely on purpose: a handshake the kernel says in words
+/// that are not these would read as one that never happened, which is the one
+/// finding that would send the next run looking in the wrong place.
+const HANDSHAKE_WORDS: [&str; 12] = [
+    "register to ipa",
+    "num_q6_rules",
+    "endp_desc",
+    "ipa3_qmi",
+    "ipa_uc",
+    "gsi",
+    "mhi",
+    "mtu",
+    "handshake",
+    "ipa_rm",
+    "ep_type",
+    "ipa_ep",
+];
+
+/// The lines the kernel wrote of the modem's handshake with the IPA driver: the
+/// indication the driver sends the modem of the pipes it made, and the rule
+/// count the modem sets on the driver, which is the gate a downlink waits
+/// behind. A handshake that never happened leaves nothing here at all, which
+/// is itself the finding — but only if what was searched for is said with the
+/// lines, so that a quiet log can be told from a narrow search.
 fn handshake() -> Vec<String> {
     let Ok(log) = skyward_sys::kernel_log() else {
         return Vec::new();
@@ -3245,7 +3365,7 @@ fn handshake() -> Vec<String> {
     log.lines()
         .filter(|line| {
             let lower = line.to_ascii_lowercase();
-            ["register to ipa", "num_q6_rules", "endp_desc", "ipa3_qmi"].iter().any(|word| lower.contains(word))
+            HANDSHAKE_WORDS.iter().any(|word| lower.contains(word))
         })
         .map(|line| line.trim().to_string())
         .collect()
