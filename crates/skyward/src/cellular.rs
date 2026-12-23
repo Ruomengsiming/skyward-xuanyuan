@@ -186,9 +186,9 @@ const PORT_SOFTWARE: u8 = 0x12;
 ///
 /// The port mapper's service description carries no such output TLV at all —
 /// its answer is the operation result and nothing else — so a reply that holds
-/// this one is the finding the shape probe exists to make, and its absence is
-/// why a port that was never opened leaves no trace but the call that carries
-/// no downlink.
+/// this one is worth a whole run. Its absence is not evidence of anything, and
+/// is why the shape probe is judged by the format readback instead: an open the
+/// modem takes and opens nothing for answers exactly like one it made.
 const PORT_ID: u8 = 0x17;
 /// The request that takes the port back. Its own description gives it no
 /// input: the port it closes is the one the mapper holds for this client.
@@ -3120,27 +3120,79 @@ fn port_shapes(channel: &Channel) -> Vec<PortShape> {
     ]
 }
 
+/// What a `WDA GetDataFormat` reply names, said in the numbering its own
+/// service describes: the QoS format is `0x10` and the link layer protocol is
+/// `0x11`, whose `0x02` is the raw-ip data path this side reads.
+///
+/// The two are said apart because they are two different TLVs, and the value
+/// the probe is judged by is the one the service actually puts the protocol in.
+fn format_said(reply: &[u8]) -> String {
+    let qos = match field(qmi::body(reply), 0x10).and_then(|value| value.first().copied()) {
+        Some(value) => format!("{value:#04x}"),
+        None => String::from("none"),
+    };
+    let word = field(qmi::body(reply), 0x11)
+        .and_then(|value| value.get(..4).and_then(|head| <[u8; 4]>::try_from(head).ok()))
+        .map(u32::from_le_bytes);
+    let link = match word {
+        Some(0x00) => String::from("0x00 unknown"),
+        Some(0x01) => String::from("0x01 802.3"),
+        Some(0x02) => String::from("0x02 raw-ip"),
+        Some(0x03) => String::from("0x03 ethernet PDU"),
+        Some(other) => format!("{other:#04x}, which this does not know"),
+        None => String::from("none"),
+    };
+    format!("qos {qos}, link {link}")
+}
+
+/// Read the port's format back, say the packet as it came, and give the code
+/// the modem answered with and the reply it answered in.
+///
+/// A reply is given back even where the code is a refusal: what the modem
+/// refused with is the reading, and a packet that named nothing is said of
+/// itself by the caller.
+fn read_format(c: &mut Client<'_>, wda: Endpoint, what: &str) -> (String, Vec<u8>) {
+    match sent(c, wda, 0x0021, &[], REPLY) {
+        Ok(reply) => {
+            told_reply(&format!("port-probe {what} GetDataFormat"), &reply);
+            (code_said(&reply), reply)
+        }
+        Err(e) => {
+            told(&format!("port-probe: {what} GetDataFormat no answer: {e:#}"));
+            (String::from("no answer"), Vec::new())
+        }
+    }
+}
+
 /// Try every candidate shape of the port mapper's open request and say what
 /// each answer was, for a run that asked for it with `--port-probe`.
 ///
-/// The question is the one a call with an uplink and no downlink leaves open:
-/// the modem says `QMI_ERR_0` to the open and names no port back, so either
-/// the shape sent is not the one it reads, or it takes the request and opens
-/// nothing. Each shape is one request, and each answer is read for the port id
-/// TLV the service description does not name — a reply that holds one is worth
-/// the whole run.
+/// The port id the port mapper's own description does not name cannot be the
+/// judge: an open the modem takes and opens nothing for answers `QMI_ERR_0`
+/// exactly like one it made. What is read after every shape is the format of
+/// the port behind it instead — a format can only be read back from a port that
+/// exists, so the shape after which the modem answers `GetDataFormat` is the
+/// shape the data path was missing.
 ///
-/// A shape that names a port is closed again before the next is tried, so that
-/// what the next answer is compared against is the mapper as it was found. One
-/// that names no port is left alone, and so is the port the dial opened: the
-/// close takes no argument, so the port it takes back is the one the mapper
-/// holds for this client, which is the call's own. Nothing here ends the dial:
-/// it is a reading, and a run whose reading failed still has a call to finish.
+/// The reading taken before the loop is what the shapes are judged against: it
+/// is the format of the port the dial itself opened, so a readback that would
+/// have answered for that port anyway cannot be credited to a shape.
+///
+/// A shape that names a port, or that the format reads back after, is closed
+/// again before the next is tried, so that what the next readback is compared
+/// against is the mapper as it was found. One that shows neither is left alone,
+/// and so is the port the dial opened: the close takes no argument, so the port
+/// it takes back is the one the mapper holds for this client. Nothing here ends
+/// the dial — it is a reading, and a run whose reading failed still has a call
+/// to finish.
 fn probe_port_shapes(services: &Services, channel: &Channel) -> Result<String> {
     let dpm = services.endpoint(service::DPM)?;
+    let wda = services.endpoint(service::WDA)?;
     let mut c = services.client();
     let shapes = port_shapes(channel);
-    let mut opened: Vec<String> = Vec::new();
+    let (before, _) = read_format(&mut c, wda, "before any shape");
+    told(&format!("port-probe: before any shape, getfmt={before}"));
+    let mut answered: Vec<String> = Vec::new();
     for shape in &shapes {
         let mut body = Vec::new();
         for (tag, value) in &shape.tlvs {
@@ -3148,8 +3200,8 @@ fn probe_port_shapes(services: &Services, channel: &Channel) -> Result<String> {
         }
         let what = shape_said(shape);
         // A shape not answered in the time a reply takes is said as unanswered
-        // rather than waited on: this is seven requests, and one of them must
-        // not hold the call up for a minute.
+        // rather than waited on: this is seven shapes, and one of them must not
+        // hold the call up for a minute.
         let reply = match sent(&mut c, dpm, 0x0020, &body, REPLY) {
             Ok(reply) => reply,
             Err(e) => {
@@ -3157,17 +3209,25 @@ fn probe_port_shapes(services: &Services, channel: &Channel) -> Result<String> {
                 continue;
             }
         };
-        told_reply(&format!("port-probe {what}"), &reply);
+        told_reply(&format!("port-probe {what} open"), &reply);
         let port = field(qmi::body(&reply), PORT_ID)
             .and_then(|value| value.get(..4).and_then(|head| <[u8; 4]>::try_from(head).ok()))
             .map(u32::from_le_bytes);
-        told(&format!(
-            "port-probe: {what} result={} portid={}",
-            code_said(&reply),
-            port.map_or_else(|| String::from("none"), |id| format!("0x{id:08x}"))
-        ));
-        let Some(port) = port else { continue };
-        opened.push(format!("{what} on port {port}"));
+        // The format behind the open, whatever the open itself said: it is the
+        // one reading a port that exists answers and a port that does not
+        // cannot.
+        let (code, format) = read_format(&mut c, wda, &what);
+        told(&format!("port-probe: {what} open={} getfmt={code}", code_said(&reply)));
+        if let Some(port) = port {
+            told(&format!("port-probe: {what} portid=0x{port:08x}"));
+        }
+        if code == "0" {
+            told(&format!("port-probe: {what} format reads back: {}", format_said(&format)));
+            answered.push(what.clone());
+        }
+        if port.is_none() && code != "0" {
+            continue;
+        }
         match sent(&mut c, dpm, CLOSE_PORT, &[], REPLY) {
             Ok(reply) => {
                 told_reply(&format!("port-probe {what} close"), &reply);
@@ -3176,11 +3236,20 @@ fn probe_port_shapes(services: &Services, channel: &Channel) -> Result<String> {
             Err(e) => told(&format!("port-probe: {what} could not be closed: {e:#}")),
         }
     }
-    Ok(format!(
-        "{} shape(s) tried; {}",
-        shapes.len(),
-        if opened.is_empty() { String::from("none of them named a port") } else { opened.join(", ") }
-    ))
+    // What the run was for, on one line: which shape, if any, left a port the
+    // modem would read the format of, and whether the reading before the loop
+    // already answered, which would make that credit unearned.
+    let found = if answered.is_empty() {
+        String::from("no shape made GetDataFormat answer")
+    } else {
+        format!("GetDataFormat answered after {}", answered.join(", "))
+    };
+    let credit = if before == "0" {
+        ", but it answered before any shape was tried too, so that says nothing of the shapes"
+    } else {
+        ""
+    };
+    Ok(format!("{} shape(s) tried; {found}{credit}", shapes.len()))
 }
 
 /// Tell the modem the format the port's packets are in, and check it took the
@@ -3805,6 +3874,34 @@ mod tests {
 
     fn probed_channel() -> Channel {
         Channel { link: "rmnet_ipa0", endpoint: ENDPOINT, pipes: PIPES, measured: true }
+    }
+
+    /// A WDA GetDataFormat response holding the TLVs a format is read from: the
+    /// header is there to be skipped, and only the TLVs are read.
+    fn format_reply(qos: Option<u8>, link: Option<u32>) -> Vec<u8> {
+        let mut raw = vec![0x02, 0x00, 0x00, 0x21, 0x00, 0x00, 0x00];
+        if let Some(qos) = qos {
+            tlv(&mut raw, 0x10, &[qos]);
+        }
+        if let Some(link) = link {
+            tlv(&mut raw, 0x11, &link.to_le_bytes());
+        }
+        raw
+    }
+
+    #[test]
+    fn a_format_reply_is_read_for_the_tlv_the_service_puts_the_protocol_in() {
+        // The service puts the QoS format in 0x10 and the link layer protocol
+        // in 0x11, and 0x02 there is the raw-ip path this side reads.
+        assert_eq!(format_said(&format_reply(Some(0), Some(2))), "qos 0x00, link 0x02 raw-ip");
+        assert_eq!(format_said(&format_reply(None, Some(1))), "qos none, link 0x01 802.3");
+        assert_eq!(format_said(&format_reply(None, Some(3))), "qos none, link 0x03 ethernet PDU");
+        assert_eq!(format_said(&format_reply(None, None)), "qos none, link none");
+        let unknown = format_said(&format_reply(None, Some(0x07)));
+        assert!(unknown.contains("does not know"), "a value outside the numbering is said as one: {unknown}");
+        // A reply that only carries the QoS format names no protocol at all,
+        // which is what a readback that reads 0x10 alone would report as one.
+        assert_eq!(format_said(&format_reply(Some(0x01), None)), "qos 0x01, link none");
     }
 
     #[test]

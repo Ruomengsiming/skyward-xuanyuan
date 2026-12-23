@@ -231,10 +231,11 @@ enum Cmd {
         #[arg(long, requires = "dial")]
         flt_probe: bool,
         /// Once the call is up, try a set of candidate shapes of the port
-        /// mapper's open request and say, for each, the code the modem gave
-        /// and whether its reply named a port id: the reading that tells a
-        /// request the modem did not read from one it took and opened nothing
-        /// for. It closes every port it opens and leaves the dial alone.
+        /// mapper's open request and say, for each, the code the modem gave and
+        /// what a `WDA GetDataFormat` behind it answered: a format can only be
+        /// read back from a port that exists, so the shape the format answers
+        /// after is the one the data path was missing. It closes every port it
+        /// opens and leaves the dial alone.
         #[arg(long, requires = "dial")]
         port_probe: bool,
         /// The APN to dial with, where the card's own is not to be read from
