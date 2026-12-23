@@ -12,7 +12,9 @@
 //!
 //! Nothing here creates a table, changes one, or removes a module: the
 //! headers and the routing tables are the kernel's, and the only thing added
-//! is a rule of this module's own, which `del` takes back out again.
+//! is a rule or two of this module's own: the filter rule `del` takes back out
+//! again, and, where the driver takes it, one routing rule ahead of the rules
+//! a default table already holds.
 //!
 //! What a table holds is not read from its file under debugfs: a read of one
 //! writes the whole table into the kernel's log and answers with no bytes at
@@ -42,6 +44,7 @@ const IPA_DEVICE: &str = "/dev/ipa";
 /// this rather than by watching a call lose its downlink.
 const IPA_IOC_ADD_FLT_RULE: u64 = 0xc008_cf04; // _IOWR(0xcf, 4, struct ipa_ioc_add_flt_rule *)
 const IPA_IOC_DEL_FLT_RULE: u64 = 0xc008_cf05; // _IOWR(0xcf, 5, struct ipa_ioc_del_flt_rule *)
+const IPA_IOC_ADD_RT_RULE: u64 = 0xc008_cf02; // _IOWR(0xcf, 2, struct ipa_ioc_add_rt_rule *)
 const IPA_IOC_GET_RT_TBL: u64 = 0xc008_cf0d; // _IOWR(0xcf, 13, struct ipa_ioc_get_rt_tbl *)
 const IPA_IOC_PUT_RT_TBL: u64 = 0x4004_cf0e; // _IOW(0xcf, 14, uint32_t)
 const IPA_IOC_QUERY_EP_MAPPING: u64 = 0x8004_cf21; // _IOR(0xcf, 33, uint32_t)
@@ -171,6 +174,18 @@ fn resolve_client(ipa: &Ipa, named: Option<u32>) -> (u32, i32) {
     }
 }
 
+/// The client whose pipe the downlink is delivered on.
+///
+/// Android's working tables hand the downlink to pipe 22, not the pipe the
+/// driver's default table names, so this run says so too. A run may name one
+/// of its own, for the same reason `SKYWARD_IPA_FLT_EP` exists.
+pub fn rt_dst() -> Option<u32> {
+    std::env::var("SKYWARD_IPA_RT_DST").ok().and_then(|named| named.trim().parse().ok())
+}
+
+/// The client the downlink is handed to when a run names none.
+const DOWNLINK_DST: u32 = 53;
+
 /// One routing or filtering rule's attributes, all of them zero for a rule
 /// that matches everything: a mask of zero is what makes a rule a catch-all.
 #[repr(C)]
@@ -254,6 +269,41 @@ struct AddFltRule {
     global: u8,
     num_rules: u8,
     rules: [FltRuleAdd; 1],
+}
+
+/// `struct ipa_rt_rule`, field for field.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RtRule {
+    dst: u32,
+    hdr_hdl: u32,
+    hdr_proc_ctx_hdl: u32,
+    attrib: Attrib,
+    max_prio: u8,
+    hashable: u8,
+    retain_hdr: u8,
+    coalesce: u8,
+}
+
+/// `struct ipa_rt_rule_add`, field for field.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RtRuleAdd {
+    rule: RtRule,
+    at_rear: u8,
+    rt_rule_hdl: u32,
+    status: i32,
+}
+
+/// `struct ipa_ioc_add_rt_rule`, with room for the one rule it is sent with.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AddRtRule {
+    commit: u8,
+    ip: u32,
+    name: [u8; IPA_RESOURCE_NAME_MAX],
+    num_rules: u8,
+    rules: [RtRuleAdd; 1],
 }
 
 /// `struct ipa_flt_rule_del`, field for field.
@@ -499,6 +549,70 @@ impl Ipa {
             });
         }
         Ok(rule.flt_rule_hdl)
+    }
+
+    /// Hand every packet of `ip`'s family in `name`'s table to `dst`, ahead of
+    /// whatever the table already holds: the driver refuses a rear addition to a
+    /// default table, and the rule this run wants is one the table's own do not
+    /// already cover.
+    pub fn add_rt(&self, ip: u32, name: &str, dst: u32) -> Result<u32> {
+        ensure!(
+            name.len() < IPA_RESOURCE_NAME_MAX,
+            "{name} is too long a name for a routing table"
+        );
+        let mut asked = AddRtRule {
+            commit: 1,
+            ip,
+            name: [0; IPA_RESOURCE_NAME_MAX],
+            num_rules: 1,
+            rules: [RtRuleAdd {
+                rule: RtRule {
+                    dst,
+                    hdr_hdl: 0,
+                    hdr_proc_ctx_hdl: 0,
+                    attrib: Attrib { words: [0; 38] },
+                    max_prio: 0,
+                    hashable: 0,
+                    retain_hdr: 0,
+                    coalesce: 0,
+                },
+                at_rear: 0,
+                rt_rule_hdl: 0,
+                status: 0,
+            }],
+        };
+        asked.name[..name.len()].copy_from_slice(name.as_bytes());
+        // SAFETY: the request is a struct the kernel reads and writes back in
+        // place, holding the one rule its own `num_rules` counts.
+        let answered = unsafe { libc::ioctl(self.fd.as_raw_fd(), IPA_IOC_ADD_RT_RULE as _, &mut asked as *mut AddRtRule) };
+        let rule = asked.rules[0];
+        let error = std::io::Error::last_os_error();
+        if answered < 0 {
+            bail!(
+                "the {} rule handing everything to client {dst} ({}) in {name} was refused: the driver answered {answered}, {error} ({})",
+                family(ip),
+                client(dst),
+                errno(error.raw_os_error())
+            );
+        }
+        ensure!(
+            asked.num_rules == 1,
+            "the {} rule for {name} was answered with {} rules in place of the one sent",
+            family(ip),
+            asked.num_rules
+        );
+        ensure!(
+            rule.status == 0,
+            "the {} rule for {name} was not added: its own status is {}",
+            family(ip),
+            rule.status
+        );
+        ensure!(
+            rule.rt_rule_hdl != 0,
+            "the {} rule for {name} was answered as added but was given no handle",
+            family(ip)
+        );
+        Ok(rule.rt_rule_hdl)
     }
 
     /// Take a rule back out, which is how a run that stopped half way leaves
@@ -798,6 +912,14 @@ pub fn install(named: Option<u32>) -> Result<String> {
         .rt_tbl(V6, WAN_RT_TABLE)
         .context("look up the v6 default WAN routing table")?;
     log(&format!("{WAN_RT_TABLE} for v6 is handle {v6}"));
+
+    let dst = rt_dst().unwrap_or(DOWNLINK_DST);
+    for ip in [V4, V6] {
+        match ipa.add_rt(ip, WAN_RT_TABLE, dst) {
+            Ok(handle) => log(&format!("the {} routing rule is handle {handle}, handing everything to client {dst} ({})", family(ip), client(dst))),
+            Err(e) => log(&format!("the {} routing rule was refused ({e:#}), so the table keeps its own", family(ip))),
+        }
+    }
 
     let mut reading = filter_reading();
     log(&format!(
@@ -1147,6 +1269,8 @@ mod tests {
         assert_eq!(IPA_IOC_ADD_FLT_RULE, folded);
         let folded = (3u64 << 30) | (8 << 16) | (0xcf << 8) | 5;
         assert_eq!(IPA_IOC_DEL_FLT_RULE, folded);
+        let folded = (3u64 << 30) | (8 << 16) | (0xcf << 8) | 2;
+        assert_eq!(IPA_IOC_ADD_RT_RULE, folded);
         let folded = (3u64 << 30) | (8 << 16) | (0xcf << 8) | 13;
         assert_eq!(IPA_IOC_GET_RT_TBL, folded);
         let folded = (1u64 << 30) | (4 << 16) | (0xcf << 8) | 14;

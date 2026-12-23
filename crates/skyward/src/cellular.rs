@@ -210,6 +210,9 @@ const REQUESTED_SETTINGS: u32 = 0x2310;
 const METRIC: u32 = 30000;
 /// The IPv4 family number a WDS request names.
 const IPV4: u8 = 4;
+/// The counters a Get Packet Statistics asks for: every one the service
+/// numbers, from tx_packets_ok at bit 0 to rx_packets_dropped at bit 9.
+const COUNTERS: u32 = 0x03ff;
 /// The file the call's name servers go in where nothing else holds them.
 const RESOLV: &str = "/etc/resolv.conf";
 
@@ -405,15 +408,40 @@ fn dialing(
         "connected: {call}; the modem says {state}; {LINK} holds {settings}; the default route through {} is at metric {METRIC}",
         settings.gateway
     ));
+    // Read here, and not only from `status`, because the counters answer the
+    // client that started the call: a later run is a client of its own and
+    // gets the call's last counters instead of the live ones.
+    if step("bearer-stats", || bearer_stats(&services)).is_err() {
+        told("bearer-stats: the dial carries on without the modem's counters");
+    }
+    hold();
     Ok(())
+}
+
+/// Keep the call this run made for as long as the environment asks, so that a
+/// window exists to ping and read the modem's counters through.
+///
+/// This is a hook for testing and nothing else: a dial that ends tears its
+/// link down on the way out, and what a run outside the phone has to measure
+/// has to be measured before that. Unset, empty, not a number, or zero is the
+/// run it has always been.
+fn hold() {
+    let Ok(named) = std::env::var("SKYWARD_CELLULAR_HOLD_SECS") else { return };
+    let Ok(secs) = named.trim().parse::<u64>() else { return };
+    if secs == 0 {
+        return;
+    }
+    told(&format!("hold: the call is kept for {secs}s, the link stays up until then"));
+    std::thread::sleep(Duration::from_secs(secs));
 }
 
 /// Say what the data path looks like now, for a run that did not make it:
 /// the rmnet interfaces the kernel has, what each holds, and the routes
 /// through them.
 ///
-/// This asks the modem nothing and starts nothing, so it can be run beside a
-/// dial that went wrong, or after one, without touching the call it left.
+/// This starts nothing, so it can be run beside a dial that went wrong, or
+/// after one, without touching the call it left. The modem is asked only for
+/// its own packet counters, which is a reading and not a request.
 pub fn status(modem: &Modem) -> Result<()> {
     told(&format!("status: interfaces named {}*", modem.interface_prefix));
     let links = rmnet::links(&modem.interface_prefix);
@@ -446,7 +474,18 @@ pub fn status(modem: &Modem) -> Result<()> {
             told(&format!("  {} on {} at metric {}", route.destination, route.interface, route.metric));
         }
     }
+    told(&format!("  the modem's counters: {}", bearer_line()));
     Ok(())
+}
+
+/// The modem's packet counters, read from a client of this run's own: the
+/// socket a dial used is gone once that run ends, so this is a second client,
+/// and the line says which of the two readings it is.
+fn bearer_line() -> String {
+    match Services::wait(&[service::WDS], &[service::WDS], POLL * 2).and_then(|services| bearer_stats(&services)) {
+        Ok(said) => said,
+        Err(e) => format!("not read: {e:#}"),
+    }
 }
 
 /// The steps a modem comes up in, in the order they have to happen.
@@ -2973,6 +3012,51 @@ fn call_state(services: &Services) -> Result<String> {
     };
     ensure!(said == "connected", "the call is {said}");
     Ok(String::from(said))
+}
+
+/// The counters the modem keeps of the call's packets, as it counts them.
+///
+/// This is the only reading that says a downlink packet reached the modem at
+/// all: the counters on this side move for what the phone sends and for what
+/// the kernel takes off the link, while the modem's own move only for a packet
+/// it received.
+fn bearer_stats(services: &Services) -> Result<String> {
+    let wds = services.endpoint(service::WDS)?;
+    let mut c = services.client();
+    let mut body = Vec::new();
+    tlv(&mut body, 0x01, &COUNTERS.to_le_bytes());
+    let reply = sent(&mut c, wds, 0x0024, &body, REPLY).context("WDS GetPacketStatistics")?;
+    let held = qmi::body(&reply);
+    let counted = |tag: u8| counter(held, tag).map_or_else(|| String::from("none"), |n| n.to_string());
+    // A client that holds no call of its own is refused, and given the
+    // counters of the call the modem last had: a socket of this run's own is
+    // such a client, and those counters are what it can still read.
+    Ok(match said(&reply) {
+        qmi::Outcome::Done => format!(
+            "the modem counts rx_bytes {} in rx_packets {}, tx_bytes {} in tx_packets {}",
+            counted(0x1a),
+            counted(0x11),
+            counted(0x19),
+            counted(0x10)
+        ),
+        _ => format!(
+            "this client holds no call ({}), so the modem's last call counted rx_bytes {} and tx_bytes {}",
+            qmi::verdict(held),
+            counted(0x1c),
+            counted(0x1b)
+        ),
+    })
+}
+
+/// One counter of a reply, in the width the service gives it: the packet
+/// counts are 32 bits and the byte counts 64.
+fn counter(reply: &[u8], tag: u8) -> Option<u64> {
+    let held = field(reply, tag)?;
+    match held.len() {
+        4 => Some(u64::from(u32::from_le_bytes(held[..].try_into().ok()?))),
+        8 => Some(u64::from_le_bytes(held[..].try_into().ok()?)),
+        _ => None,
+    }
 }
 
 /// The IPA channel the call's data path is programmed with: the link the
