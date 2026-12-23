@@ -230,6 +230,13 @@ enum Cmd {
         /// run does without it.
         #[arg(long, requires = "dial")]
         flt_probe: bool,
+        /// Once the call is up, try a set of candidate shapes of the port
+        /// mapper's open request and say, for each, the code the modem gave
+        /// and whether its reply named a port id: the reading that tells a
+        /// request the modem did not read from one it took and opened nothing
+        /// for. It closes every port it opens and leaves the dial alone.
+        #[arg(long, requires = "dial")]
+        port_probe: bool,
         /// The APN to dial with, where the card's own is not to be read from
         /// the modem.
         #[arg(long)]
@@ -435,7 +442,9 @@ fn main() -> Result<()> {
             haptics::probe(&haptics, position, ticks)
         }
         #[cfg(target_os = "android")]
-        Cmd::Cellular { config, probe, dial, status, flt_only, flt_ep, flt_probe, apn, subscription, pin_file } => {
+        Cmd::Cellular {
+            config, probe, dial, status, flt_only, flt_ep, flt_probe, port_probe, apn, subscription, pin_file,
+        } => {
             let device = DeviceConfig::load(&config)?;
             let modem = device.modem.as_ref().context("the configuration describes no modem")?;
             // The link whose carrier decides who holds the resolver: while a
@@ -446,7 +455,7 @@ fn main() -> Result<()> {
             } else if flt_only {
                 cellular::flt_only(flt_ep.or_else(skyward_net::ipa::flt_ep))
             } else if dial {
-                cellular::dial(modem, wifi, apn.as_deref(), subscription, pin_file.as_deref(), flt_probe)
+                cellular::dial(modem, wifi, apn.as_deref(), subscription, pin_file.as_deref(), flt_probe, port_probe)
             } else if probe {
                 cellular::probe(modem)
             } else {

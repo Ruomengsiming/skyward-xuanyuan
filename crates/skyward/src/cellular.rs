@@ -176,6 +176,23 @@ const ENDPOINT_TYPE: u32 = 4;
 /// driver whose own report answers with nothing.
 const ENDPOINT: u32 = 1;
 const PIPES: (u32, u32) = (2, 20);
+/// The tags the port mapper's open request is made of, as its own service
+/// describes them: the control ports, the hardware data ports and the
+/// software data ports, each an array behind a one-byte count.
+const PORT_CONTROL: u8 = 0x10;
+const PORT_HARDWARE: u8 = 0x11;
+const PORT_SOFTWARE: u8 = 0x12;
+/// The tag a reply would name an opened port in, where the modem names one.
+///
+/// The port mapper's service description carries no such output TLV at all —
+/// its answer is the operation result and nothing else — so a reply that holds
+/// this one is the finding the shape probe exists to make, and its absence is
+/// why a port that was never opened leaves no trace but the call that carries
+/// no downlink.
+const PORT_ID: u8 = 0x17;
+/// The request that takes the port back. Its own description gives it no
+/// input: the port it closes is the one the mapper holds for this client.
+const CLOSE_PORT: u16 = 0x0021;
 /// The aggregation the channel is programmed with, the formats it takes, and
 /// the most an aggregation carries.
 const AGGREGATION: u32 = 0x1e;
@@ -256,6 +273,9 @@ pub fn probe(modem: &Modem) -> Result<()> {
 /// `flt_probe` says whether the probe that tries a rule on every pipe a client
 /// holds is run once the call is up; without it this run is the one it has
 /// always been, and installs only its own rules.
+/// `port_probe` says whether the probe that tries a set of candidate shapes of
+/// the port mapper's open request is run once the call is up, and closed again
+/// after it; without it this run sends the modem exactly what it always has.
 ///
 /// However this ends, it says last what it left running: a run that ends with
 /// the modem's storage gone is one the phone resets a few seconds later, and
@@ -267,13 +287,22 @@ pub fn dial(
     subscription: u32,
     pin: Option<&Path>,
     flt_probe: bool,
+    port_probe: bool,
 ) -> Result<()> {
-    let done = dialing(modem, wifi, apn, subscription, pin, flt_probe);
+    let done = dialing(modem, wifi, apn, subscription, pin, flt_probe, port_probe);
     helpers(modem);
     done
 }
 
-fn dialing(modem: &Modem, wifi: Option<&str>, apn: Option<&str>, subscription: u32, pin: Option<&Path>, flt_probe: bool) -> Result<()> {
+fn dialing(
+    modem: &Modem,
+    wifi: Option<&str>,
+    apn: Option<&str>,
+    subscription: u32,
+    pin: Option<&Path>,
+    flt_probe: bool,
+    port_probe: bool,
+) -> Result<()> {
     // The first line of the run, and the one that says which run the lines
     // after it belong to where the phone resets before the last of them.
     told(&format!(
@@ -327,6 +356,16 @@ fn dialing(modem: &Modem, wifi: Option<&str>, apn: Option<&str>, subscription: u
     step("family", || ip_family(&services))?;
     let call = step("call", || start_call(&services, &apn))?;
     let state = step("state", || call_state(&services))?;
+    // The probe a run asked for, once the call is up: every candidate shape of
+    // the port mapper's open request is tried in turn, so that a call carrying
+    // an uplink and no downlink says whether the open it was built on is one
+    // the modem read at all. It goes before the rest of the run's programming
+    // so that nothing below is counted against a mapper the probe moved, and a
+    // probe that cannot run says so and leaves the dial to carry on: it is a
+    // reading, and a run whose reading failed still has a call to finish.
+    if port_probe && step("port-probe", || probe_port_shapes(&services, &channel)).is_err() {
+        told("port-probe: the dial carries on without the probe's answer");
+    }
     let settings = step("settings", || runtime_settings(&services))?;
     // The call carries packets whether or not a terminal can make one, so a
     // range that cannot be written is said and does not end the run. It is
@@ -1965,6 +2004,17 @@ fn told_reply(what: &str, reply: &[u8]) {
     }
 }
 
+/// The code a reply's result TLV names, as a log carries it: zero for a
+/// request the modem did, and the code it gave for one it refused.
+fn code_said(reply: &[u8]) -> String {
+    match qmi::outcome(qmi::body(reply)) {
+        qmi::Outcome::Done => String::from("0"),
+        qmi::Outcome::Refused(Some(code)) => code.to_string(),
+        qmi::Outcome::Refused(None) => String::from("no code"),
+        qmi::Outcome::NoResult => String::from("no result TLV"),
+    }
+}
+
 /// Send one QMI request, say the whole reply as it came, and give its body:
 /// what `ask` gives, with the packet said on the way.
 fn ask_told(
@@ -3010,6 +3060,129 @@ fn data_port(services: &Services, channel: &Channel) -> Result<String> {
     ))
 }
 
+/// One candidate shape of the port mapper's open request: the name the log
+/// carries it under, and the TLVs it is sent as.
+struct PortShape {
+    name: &'static str,
+    tlvs: Vec<(u8, Vec<u8>)>,
+}
+
+/// A shape as the log names it: each TLV's tag and how many bytes it holds.
+fn shape_said(shape: &PortShape) -> String {
+    let parts: Vec<String> = shape.tlvs.iter().map(|(tag, value)| format!("{tag:#04x} {}B", value.len())).collect();
+    format!("{}({})", shape.name, parts.join("+"))
+}
+
+/// The candidate shapes `--port-probe` tries, in the order it tries them.
+///
+/// The baseline comes first: it is the shape the dial itself opens the port
+/// with, so its answer is the reading every other one is compared against, and
+/// it is taken before any of them can leave the port mapper holding something
+/// else. What follows are the ways a modem that answers `QMI_ERR_0` and opens
+/// nothing could be reading the request differently: the array's count byte
+/// present and absent, the element cut down to the two words that name a port,
+/// the pipes named by a TLV of their own, and the control- and software-port
+/// arrays the service describes beside the hardware one.
+fn port_shapes(channel: &Channel) -> Vec<PortShape> {
+    let ep = channel.endpoint;
+    let (consumer, producer) = channel.pipes;
+    // One element of a port array: the count the array sits behind, then the
+    // element's own words.
+    let array = |count: u8, words: &[u32]| {
+        let mut value = vec![count];
+        for word in words {
+            value.extend_from_slice(&word.to_le_bytes());
+        }
+        value
+    };
+    // The four words the dial opens the port with: the endpoint's type, its
+    // number, and the two pipes behind it.
+    let hardware = array(1, &[ENDPOINT_TYPE, ep, consumer, producer]);
+    let pair = array(1, &[ENDPOINT_TYPE, ep]);
+    // A control port is the pair behind a name, which is a string and ends
+    // where its NUL does: an empty one is the shortest there is.
+    let mut control = vec![1u8, 0];
+    control.extend_from_slice(&ENDPOINT_TYPE.to_le_bytes());
+    control.extend_from_slice(&ep.to_le_bytes());
+    let mut software = pair.clone();
+    software.push(0);
+    vec![
+        PortShape { name: "E", tlvs: vec![(PORT_HARDWARE, hardware.clone())] },
+        PortShape { name: "A", tlvs: vec![(PORT_CONTROL, pair.clone())] },
+        PortShape { name: "B", tlvs: vec![(PORT_CONTROL, array(2, &[ENDPOINT_TYPE, ep]))] },
+        PortShape { name: "C", tlvs: vec![(PORT_CONTROL, hardware.clone())] },
+        PortShape { name: "D", tlvs: vec![(PORT_CONTROL, pair), (PORT_HARDWARE, consumer.to_le_bytes().to_vec())] },
+        PortShape { name: "F", tlvs: vec![(PORT_CONTROL, control.clone())] },
+        PortShape {
+            name: "G",
+            tlvs: vec![(PORT_CONTROL, control), (PORT_HARDWARE, hardware), (PORT_SOFTWARE, software)],
+        },
+    ]
+}
+
+/// Try every candidate shape of the port mapper's open request and say what
+/// each answer was, for a run that asked for it with `--port-probe`.
+///
+/// The question is the one a call with an uplink and no downlink leaves open:
+/// the modem says `QMI_ERR_0` to the open and names no port back, so either
+/// the shape sent is not the one it reads, or it takes the request and opens
+/// nothing. Each shape is one request, and each answer is read for the port id
+/// TLV the service description does not name — a reply that holds one is worth
+/// the whole run.
+///
+/// A shape that names a port is closed again before the next is tried, so that
+/// what the next answer is compared against is the mapper as it was found. One
+/// that names no port is left alone, and so is the port the dial opened: the
+/// close takes no argument, so the port it takes back is the one the mapper
+/// holds for this client, which is the call's own. Nothing here ends the dial:
+/// it is a reading, and a run whose reading failed still has a call to finish.
+fn probe_port_shapes(services: &Services, channel: &Channel) -> Result<String> {
+    let dpm = services.endpoint(service::DPM)?;
+    let mut c = services.client();
+    let shapes = port_shapes(channel);
+    let mut opened: Vec<String> = Vec::new();
+    for shape in &shapes {
+        let mut body = Vec::new();
+        for (tag, value) in &shape.tlvs {
+            tlv(&mut body, *tag, value);
+        }
+        let what = shape_said(shape);
+        // A shape not answered in the time a reply takes is said as unanswered
+        // rather than waited on: this is seven requests, and one of them must
+        // not hold the call up for a minute.
+        let reply = match sent(&mut c, dpm, 0x0020, &body, REPLY) {
+            Ok(reply) => reply,
+            Err(e) => {
+                told(&format!("port-probe: {what} no answer: {e:#}"));
+                continue;
+            }
+        };
+        told_reply(&format!("port-probe {what}"), &reply);
+        let port = field(qmi::body(&reply), PORT_ID)
+            .and_then(|value| value.get(..4).and_then(|head| <[u8; 4]>::try_from(head).ok()))
+            .map(u32::from_le_bytes);
+        told(&format!(
+            "port-probe: {what} result={} portid={}",
+            code_said(&reply),
+            port.map_or_else(|| String::from("none"), |id| format!("0x{id:08x}"))
+        ));
+        let Some(port) = port else { continue };
+        opened.push(format!("{what} on port {port}"));
+        match sent(&mut c, dpm, CLOSE_PORT, &[], REPLY) {
+            Ok(reply) => {
+                told_reply(&format!("port-probe {what} close"), &reply);
+                told(&format!("port-probe: {what} closed with DPM ClosePort: result={}", code_said(&reply)));
+            }
+            Err(e) => told(&format!("port-probe: {what} could not be closed: {e:#}")),
+        }
+    }
+    Ok(format!(
+        "{} shape(s) tried; {}",
+        shapes.len(),
+        if opened.is_empty() { String::from("none of them named a port") } else { opened.join(", ") }
+    ))
+}
+
 /// Tell the modem the format the port's packets are in, and check it took the
 /// one asked for: a call whose format the modem changed carries nothing this
 /// side can read.
@@ -3628,6 +3801,59 @@ mod tests {
         assert_eq!(order, ["rmnet_ctl", "rmnet_core", "rmnet_shs"]);
         assert!(noted.is_none());
         std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    fn probed_channel() -> Channel {
+        Channel { link: "rmnet_ipa0", endpoint: ENDPOINT, pipes: PIPES, measured: true }
+    }
+
+    #[test]
+    fn the_baseline_shape_is_the_bytes_the_dial_sends() {
+        let shapes = port_shapes(&probed_channel());
+        let baseline = &shapes[0];
+        assert_eq!(baseline.name, "E", "the baseline is tried first: the rest are read against its answer");
+        let mut sent = Vec::new();
+        for (tag, value) in &baseline.tlvs {
+            tlv(&mut sent, *tag, value);
+        }
+        // One hardware data port behind a one-byte count: the endpoint's type,
+        // its number, and the two pipes behind it, little-endian.
+        let mut wanted = vec![PORT_HARDWARE, 17, 0, 1];
+        for word in [ENDPOINT_TYPE, ENDPOINT, PIPES.0, PIPES.1] {
+            wanted.extend_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(sent, wanted, "a probe run must send the dial's own shape byte for byte");
+    }
+
+    #[test]
+    fn every_candidate_shape_is_named_and_sized_as_it_is_sent() {
+        let said: Vec<String> = port_shapes(&probed_channel()).iter().map(shape_said).collect();
+        assert_eq!(
+            said,
+            [
+                "E(0x11 17B)",
+                "A(0x10 8B)",
+                "B(0x10 9B)",
+                "C(0x10 17B)",
+                "D(0x10 8B+0x11 4B)",
+                "F(0x10 10B)",
+                "G(0x10 10B+0x11 17B+0x12 10B)",
+            ],
+            "the log's name for a shape is what was sent: a tag and a length per TLV"
+        );
+    }
+
+    #[test]
+    fn the_control_port_shape_is_the_pair_behind_an_empty_name() {
+        let shapes = port_shapes(&probed_channel());
+        let control = &shapes.iter().find(|shape| shape.name == "F").expect("the control-port shape is tried");
+        let value = &control.tlvs[0].1;
+        assert_eq!(control.tlvs[0].0, PORT_CONTROL);
+        // The count, then a name that ends where its NUL does, then the pair.
+        assert_eq!(value[0], 1, "one element");
+        assert_eq!(value[1], 0, "an empty name is a NUL and nothing else");
+        assert_eq!(&value[2..6], &ENDPOINT_TYPE.to_le_bytes());
+        assert_eq!(&value[6..10], &ENDPOINT.to_le_bytes());
     }
 }
 
