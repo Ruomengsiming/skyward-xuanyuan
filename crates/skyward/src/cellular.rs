@@ -3035,29 +3035,41 @@ fn data_port(services: &Services, channel: &Channel) -> Result<String> {
     }
     let mut body = Vec::new();
     tlv(&mut body, 0x11, &port);
-    // What is sent is unchanged; only the reply is kept rather than dropped.
-    // The port id the modem names back is the one reading that tells a port it
-    // opened from one it took and made no mapping for, which from this side is
-    // a call with an uplink and no downlink.
+    // What is sent is unchanged. What the reply is read for is changed: the
+    // service describes this output as the operation result and nothing else,
+    // so there is no port id in it to read. Reading `0x10` for one named a TLV
+    // the modem never sends, so that reading was "no port id at all" on every
+    // run — which said a port the modem took and mapped nothing for, and sent
+    // earlier runs after a fault that was in this reading and not in the port.
     let reply = ask_told(&mut c, dpm, 0x0020, &body, CALL, "DPM OpenDataPort").context("DPM OpenDataPort")?;
-    let named = match field(&reply, 0x10) {
-        Some(id) => match id.get(..4).and_then(|head| <[u8; 4]>::try_from(head).ok()) {
-            Some(word) => {
-                let port_id = u32::from_le_bytes(word);
-                format!(
-                    "port {port_id} back, which is {} the endpoint {} asked for",
-                    if port_id == channel.endpoint { "the same as" } else { "not" },
-                    channel.endpoint
-                )
-            }
-            None => format!("{} back, {}B, which is not a port id", hex::encode(&id), id.len()),
-        },
-        None => String::from("no port id at all"),
-    };
     Ok(format!(
-        "the port is open on endpoint {} with pipes {}/{}, and the modem names {named}",
-        channel.endpoint, channel.pipes.0, channel.pipes.1
+        "the port is open on endpoint {} with pipes {}/{}, and the modem answered code 0: {}",
+        channel.endpoint,
+        channel.pipes.0,
+        channel.pipes.1,
+        held_beside(&reply)
     ))
+}
+
+/// What a reply carries beside its operation result: each TLV's tag and how
+/// many bytes it holds, or that it carries nothing else at all.
+///
+/// The result TLV is left out because it is the operation result said above,
+/// not one of the things said beside it. The port mapper's open output is
+/// described as that result and nothing else, so a reply holding only it is the
+/// expected answer and is said as the answer it is rather than as something
+/// missing from it.
+fn held_beside(body: &[u8]) -> String {
+    let held: Vec<String> = qmi::tlvs(body)
+        .iter()
+        .filter(|(tag, _)| *tag != 0x02)
+        .map(|(tag, value)| format!("{tag:#04x} {}B", value.len()))
+        .collect();
+    if held.is_empty() {
+        String::from("the reply is its operation result and carries no other TLV")
+    } else {
+        format!("the reply carries {}", held.join(" "))
+    }
 }
 
 /// One candidate shape of the port mapper's open request: the name the log
@@ -3120,6 +3132,34 @@ fn port_shapes(channel: &Channel) -> Vec<PortShape> {
     ]
 }
 
+/// A link layer protocol, said in the numbering the WDA service numbers it by:
+/// libqmi's `QmiWdaLinkLayerProtocol` in `qmi-enums-wda.h`, where `0x00` is
+/// unknown, `0x01` is 802.3, `0x02` is raw-ip and `0x03` is the ethernet PDU.
+///
+/// There is no 802.11 in this enum, and `0x04` is not one of its values: an
+/// earlier reading of this file named `0x02` as 802.11, which is the numbering
+/// of a different service, and said a port carrying raw-ip was carrying
+/// something this side could not read.
+fn link_said(word: Option<u32>) -> String {
+    match word {
+        Some(0x00) => String::from("0x00 unknown"),
+        Some(0x01) => String::from("0x01 802.3"),
+        Some(0x02) => String::from("0x02 raw-ip"),
+        Some(0x03) => String::from("0x03 ethernet PDU"),
+        Some(other) => format!("{other:#04x}, which this does not know"),
+        None => String::from("none"),
+    }
+}
+
+/// A QoS format, as the WDA service numbers it: one byte, which is the byte
+/// `0x10` holds, and `none` where the service left it out of the reply.
+fn qos_said(byte: Option<u8>) -> String {
+    match byte {
+        Some(value) => format!("{value:#04x}"),
+        None => String::from("none"),
+    }
+}
+
 /// What a `WDA GetDataFormat` reply names, said in the numbering its own
 /// service describes: the QoS format is `0x10` and the link layer protocol is
 /// `0x11`, whose `0x02` is the raw-ip data path this side reads.
@@ -3127,22 +3167,11 @@ fn port_shapes(channel: &Channel) -> Vec<PortShape> {
 /// The two are said apart because they are two different TLVs, and the value
 /// the probe is judged by is the one the service actually puts the protocol in.
 fn format_said(reply: &[u8]) -> String {
-    let qos = match field(qmi::body(reply), 0x10).and_then(|value| value.first().copied()) {
-        Some(value) => format!("{value:#04x}"),
-        None => String::from("none"),
-    };
+    let qos = qos_said(field(qmi::body(reply), 0x10).and_then(|value| value.first().copied()));
     let word = field(qmi::body(reply), 0x11)
         .and_then(|value| value.get(..4).and_then(|head| <[u8; 4]>::try_from(head).ok()))
         .map(u32::from_le_bytes);
-    let link = match word {
-        Some(0x00) => String::from("0x00 unknown"),
-        Some(0x01) => String::from("0x01 802.3"),
-        Some(0x02) => String::from("0x02 raw-ip"),
-        Some(0x03) => String::from("0x03 ethernet PDU"),
-        Some(other) => format!("{other:#04x}, which this does not know"),
-        None => String::from("none"),
-    };
-    format!("qos {qos}, link {link}")
+    format!("qos {qos}, link {}", link_said(word))
 }
 
 /// Read the port's format back, say the packet as it came, and give the code
@@ -3287,31 +3316,34 @@ fn data_format(services: &Services, channel: &Channel) -> Result<String> {
             "the modem took another data format than the one asked for: {tag:#04x} is {held:?}, not {wanted}"
         );
     }
-    // The link layer protocol went out as `0x00` — the value the phone's own
-    // system sends — and was never read back: a modem holding another one
-    // carries packets this side cannot read, and a downlink that never arrives
-    // is what that looks like from here. So the format is read back rather
-    // than assumed, and what is sent is left exactly as it was.
+    // The link layer protocol went out as `0x02` — raw-ip, the protocol this
+    // side reads — and was never read back: a modem holding another one carries
+    // packets this side cannot read, and a downlink that never arrives is what
+    // that looks like from here. So the format is read back rather than
+    // assumed, and what is sent is left exactly as it was.
+    //
+    // The readback reads the TLV the service puts each value in: `0x10` is the
+    // QoS format and `0x11` the link layer protocol. Reading `0x10` for the
+    // protocol said the QoS byte as one, so a port set to raw-ip read back as
+    // "0x00, unknown" — a fault in this reading, not in the port.
     //
     // A readback that cannot be read is said and not fatal: the call is the
     // thing being dialed, and a modem that answers nothing here still carries
     // the uplink this run has today.
-    let link = match sent(&mut c, wda, 0x0021, &[], CALL) {
+    let (link, qos) = match sent(&mut c, wda, 0x0021, &[], CALL) {
         Ok(reply) => {
             told_reply("WDA GetDataFormat", &reply);
-            match field(qmi::body(&reply), 0x10).and_then(|value| value.first().copied()) {
-                Some(0x00) => String::from("0x00, unknown"),
-                Some(0x01) => String::from("0x01, 802.3"),
-                Some(0x02) => String::from("0x02, 802.11"),
-                Some(0x04) => String::from("0x04, 802.3 and 802.11"),
-                Some(other) => format!("{other:#04x}, which this does not know"),
-                None => String::from("no link layer protocol named at all"),
-            }
+            let held = |tag: u8| field(qmi::body(&reply), tag);
+            let word = held(0x11)
+                .and_then(|value| value.get(..4).and_then(|head| <[u8; 4]>::try_from(head).ok()))
+                .map(u32::from_le_bytes);
+            let qos = held(0x10).and_then(|value| value.first().copied());
+            (link_said(word), qos_said(qos))
         }
-        Err(e) => format!("not read back ({e:#})"),
+        Err(e) => (format!("not read back ({e:#})"), String::from("not read back")),
     };
     Ok(format!(
-        "the port takes {MAX_DATAGRAMS} datagrams of {MAX_SIZE} bytes at most, aggregated; read back, its link layer protocol is {link}"
+        "the port takes {MAX_DATAGRAMS} datagrams of {MAX_SIZE} bytes at most, aggregated; read back, its link layer protocol is {link} and its QoS format is {qos}"
     ))
 }
 
@@ -3902,6 +3934,55 @@ mod tests {
         // A reply that only carries the QoS format names no protocol at all,
         // which is what a readback that reads 0x10 alone would report as one.
         assert_eq!(format_said(&format_reply(Some(0x01), None)), "qos 0x01, link none");
+    }
+
+    #[test]
+    fn the_link_layer_protocol_is_numbered_as_the_wda_service_numbers_it() {
+        // libqmi's QmiWdaLinkLayerProtocol, in qmi-enums-wda.h: 0x00 unknown,
+        // 0x01 802.3, 0x02 raw-ip, 0x03 ethernet PDU. There is no 802.11 in
+        // this enum, so a reading that names 0x02 as 802.11 is reading the
+        // numbering of a different service and says raw-ip is unreadable.
+        assert_eq!(link_said(Some(0x00)), "0x00 unknown");
+        assert_eq!(link_said(Some(0x01)), "0x01 802.3");
+        assert_eq!(link_said(Some(0x02)), "0x02 raw-ip");
+        assert_eq!(link_said(Some(0x03)), "0x03 ethernet PDU");
+        assert_eq!(link_said(None), "none");
+        for value in 0x00u32..=0x03 {
+            let said = link_said(Some(value));
+            assert!(!said.contains("802.11"), "{value:#04x} is not 802.11: {said}");
+        }
+    }
+
+    #[test]
+    fn the_value_set_data_format_sends_is_the_protocol_this_side_reads() {
+        // 0x02 is what SetDataFormat puts in 0x11, so the enum is what decides
+        // whether the bytes sent name raw-ip: a numbering that moved 0x02 off
+        // raw-ip would have this side asking for a format it cannot carry.
+        assert_eq!(link_said(Some(0x02)), "0x02 raw-ip");
+    }
+
+    #[test]
+    fn a_qos_format_is_the_byte_the_service_puts_in_its_own_tlv() {
+        assert_eq!(qos_said(Some(0x00)), "0x00");
+        assert_eq!(qos_said(Some(0x01)), "0x01");
+        assert_eq!(qos_said(None), "none");
+    }
+
+    #[test]
+    fn an_open_reply_is_read_for_what_it_holds_and_not_for_a_port_id() {
+        // The port mapper's open output is described as the operation result
+        // and nothing else, so a reply holding only that is the answer rather
+        // than a fault, and no port id is read out of it.
+        let mut only_result = Vec::new();
+        tlv(&mut only_result, 0x02, &[0, 0, 0, 0]);
+        let said = held_beside(&only_result);
+        assert_eq!(said, "the reply is its operation result and carries no other TLV");
+        assert!(!said.contains("port id"), "an open reply is not read for a port id: {said}");
+        // Anything the modem does put beside the result is named by tag and
+        // length, so the next run knows what came back without the phone.
+        let mut with_more = only_result.clone();
+        tlv(&mut with_more, 0x10, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(held_beside(&with_more), "the reply carries 0x10 8B");
     }
 
     #[test]
