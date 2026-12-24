@@ -10,11 +10,17 @@
 
 **目标**：让小米 15 Ultra（xuanyuan / SM8750）的 Skyward recovery 里，蜂窝数据**下行**能收到包。
 
-**现状**：上行通（包进了 IPA 硬件，`hw_tx`/`tx_compl` 有计数），**下行恒为 0**。
+**现状（2026-12-24 收尾时）**：上行通（包进了 IPA 硬件，`hw_tx`/`tx_compl` 有计数），**下行恒为 0**。
 根因已收敛到 modem 侧：**IPA 的整条数据通路在 recovery 里从未被建立**——
-IPA 里没有任何已连接的端点（`ep not connected`），modem 自己数的收发双向都是 0。
+IPA 里没有任何已连接的端点（`ep not connected`，pipe 6/12/22 全试过），modem 自己数的收发双向都是 0。
 
-AP 侧已经没有可调的东西了。剩下的都在 modem 侧或 vendor 内核模块里。
+**这一轮最大的收获是砍掉了一条死路**：MHI proxy 链（`MHI_READY_IND` → `MHI_ALLOC_CHANNEL` → 建链）
+**在这台手机上根本不用**——`qcom,ipa-mhi-proxy` 在 recovery 和 Android 的 DTB 里都没有，驱动默认 false，
+总闸关着。详见 RESULTS.md §6.0。别再往那条链上投入。
+
+**同时确认了两个架构事实**：`ipa_mhi_client.c` 没有 `module_init`/probe，是纯导出函数库（加载模块
+本身什么都不会发生）；`imp_handle_allocate_channel_req` 等是**函数**不是函数指针。
+所以 `pm_stats` 里 `EMB MODEM` / `TETH MODEM` 这些客户端的出现**不代表数据通路建立过**——它们是静态注册。
 
 ---
 
@@ -83,14 +89,25 @@ AP 侧已经没有可调的东西了。剩下的都在 modem 侧或 vendor 内�
 
 ---
 
-## 六、下一步（按性价比，详见 RESULTS.md §7）
+## 六、下一步（按性价比）
 
-1. **在 recovery 里读 5 个 MPM 节点**，与 Android 的 `RING_SIZE_DL=16 / UL=6 /
-   TETH_AGGR_SIZE=24 / UC_THRESH=4` 对比。零成本，最便宜的定性手段。
-2. **查 `ipa_mhi_connect_pipe`**（`ipam` 的导出符号，真正建立通道的函数）在 recovery 里
-   有没有被调用、为什么没有。需要 `ipa.c` / `ipa_mhi_proxy.c`。
-3. **改 `ipam.ko`**，把 `:678` 的真实 QMI result 打出来并让 `:451` 无条件报错。
-   唯一能回答「modem 到底接不接受第 1 步」的办法。
+**方向已纠正**：MHI proxy 链排除后，问题回到**普通 WAN 通路**——modem 的包经 GSI pipe 进 IPA、
+再由 `rmnet_ipa0` 收上来。驱动源码现在在手（见 RESULTS.md §5.5），可以直接读，不用再猜。
+
+1. **查普通 WAN 端点是怎么被 connect 的**（首选，纯源码，不用动设备）：
+   在 `Dodge-CLO/android_kernel_oneplus_sm8750-modules` 的 `celerity-6.12` 分支读
+   `ipa_v3/ipa.c` 里的 `ipa3_wwan_ioctl` / `ipa3_setup_wan_prod_pipe` / `ipa3_setup_wan_cons_pipe`，
+   弄清「已连接端点」是在哪一步产生的、前置条件是什么。
+   已知：`soc:qcom,rmnet-ipa → rmnet_ipa3` 在 recovery 里**是绑定的**，`ipa3_wwan_ioctl` 也打出了
+   `dev(rmnet_skyward) register to IPA`——所以断点在更后面。
+2. **改 `ipam.ko`，把被静默吞掉的 QMI result 打出来**：`ipa3_check_qmi_response()`
+   （SM8750 的 `ipa_qmi_service.c:516-546`）在 `rc >= 0` 且 result 非零时会静默返回 0。
+   代价是重建 vendor 内核模块（本机有 `build_ko_6118*.sh` 一类现成脚本）。
+3. 兜底：`is_ssr_bootup`（来自 `ipa3_uc_loaded_check()`）在 recovery 下的真实值。
+
+**已经不用再做的**（都试过或已排除）：读 MPM 节点（与 Android 完全一致）、追 MHI proxy 链
+（本机不用）、抬高 IPA 日志级别（没有开关）、在 Skyward 里实现 QMI server
+（server 属于 `ipam` 驱动，再注册会冲突）、调过滤规则动作码（0 是对的，3 是异常通道）。
 
 ---
 

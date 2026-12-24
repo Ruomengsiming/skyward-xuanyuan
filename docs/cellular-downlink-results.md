@@ -203,15 +203,22 @@ Skyward 能做的是**通过 `/dev/ipa` ioctl 触发驱动**，而不是接管�
 
 ## 7. 下一阶段的作战顺序
 
-1. **查 `ipa_mhi_connect_pipe` 在 recovery 里有没有被调用、为什么没有。**
-   它是 `ipam` 的导出符号，是真正建立通道的函数；MPM ring 尺寸已经配好（见 §3），
-   所以缺的是「连接」而不是「配置」。需要拿到 `ipa.c` / `ipa_mhi_proxy.c`
-   （本机目前只有 `ipa_qmi_service_vendor.c`）。
-2. **改 `ipam.ko`**，把 `:678` 的真实 QMI result 打出来，并让 `:451` 无条件报错。
-   唯一能回答「modem 到底接不接受第 1 步」的办法；代价是重建 vendor 内核模块
-   （本机有 `build_ko_6118*.sh` 一类现成脚本）。
-3. 查 `ipa3_qmi_set_aggr_info`（`:2034`）的调用者——它是 AP 能主动发的 `MHI_PRIME_AGGR_INFO_REQ`。
-4. 兜底：`is_ssr_bootup`（`:609-615`，来自 `ipa3_uc_loaded_check()`）在 recovery 下的真实值。
+方向已纠正：MHI proxy 链排除（§6.0）后，问题回到**普通 WAN 通路**——modem 的包经 GSI pipe 进 IPA、
+再由 `rmnet_ipa0` 收上来。
+
+1. **读源码弄清「已连接端点」是在哪一步产生的**（首选，纯源码，不用动设备）：
+   `Dodge-CLO/android_kernel_oneplus_sm8750-modules` 的 `celerity-6.12` 分支，
+   `ipa_v3/ipa.c` 里的 `ipa3_wwan_ioctl`、`ipa3_setup_wan_prod_pipe`、`ipa3_setup_wan_cons_pipe`。
+   已知 `soc:qcom,rmnet-ipa → rmnet_ipa3` 在 recovery 里**是绑定的**，`ipa3_wwan_ioctl` 也打出了
+   `dev(rmnet_skyward) register to IPA`——所以断点在更后面。
+2. **改 `ipam.ko`**，把被静默吞掉的 QMI result 打出来：`ipa3_check_qmi_response()`
+   （SM8750 的 `ipa_qmi_service.c:516-546`）在 `rc >= 0` 且 result 非零时静默返回 0。
+   代价是重建 vendor 内核模块（本机有 `build_ko_6118*.sh` 一类现成脚本）。
+3. 兜底：`is_ssr_bootup`（来自 `ipa3_uc_loaded_check()`）在 recovery 下的真实值。
+
+**已经不用再做的**：读 MPM 节点（与 Android 完全一致）、追 MHI proxy 链（本机不用）、
+抬高 IPA 日志级别（没有开关）、在 Skyward 里实现 QMI server（server 属于 `ipam`）、
+调过滤规则动作码（0 是对的）。
 
 ---
 
