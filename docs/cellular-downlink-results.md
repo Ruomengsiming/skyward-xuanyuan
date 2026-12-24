@@ -50,6 +50,7 @@
 | SAR 守护进程缺失导致失败 | `/vendor/bin/qsap_sensors` 在 recovery 能启动但随即退出：`FATAL: could not find sensors QMI service`（缺 sensor HAL） | `raw/qsap-*` |
 | Smart Transmit assert 导致下行 0 | 有一轮完整跑完**没有** assert，下行仍为 0。它是间歇性副作用 | `raw/sar-*` |
 | 抬高 IPA 日志级别能看 QMI result | 无模块参数；`ipc_logging/ipa` 含 `qmi` 的行数在**正常 Android 里也是 0** | `raw/android-ipa-knobs.txt` |
+| MPM（MHI Prime）ring 从未被配置 | **recovery 与 Android 完全相同**：`RING_SIZE_DL=16`、`RING_SIZE_UL=6`、`TETH_AGGR_SIZE=24`、`UC_THRESH=4`、`hw_type=24`，三个阶段快照都是这个值 | `raw/mpm-run.log` |
 | 判据：`wan_rx` / `mhip_gsi_stats` / `hw_stats/drop` / `active_clients` | 在**健康 Android 上同样是 0**（`active_clients` 实测是 1~2，旧记录写 0 是错的） | `raw/android-ipa-live.txt` |
 | 判据：`ipa/msg` 表 | Android 正常态也全 `W:0 R:0`，无区分力 | `raw/android-ipa-knobs.txt` |
 
@@ -138,15 +139,15 @@ Skyward 能做的是**通过 `/dev/ipa` ioctl 触发驱动**，而不是接管�
 
 ## 7. 下一阶段的作战顺序
 
-1. **在 recovery 里读 5 个 MPM 节点**，与 Android 的 `16/6/24/4` 对比。零成本；
-   若为 0 或读不出，就是「ring 从未配置」的直接证据，比 `ep not connected` 更靠近原因。
-2. **查 `ipa_mhi_connect_pipe` 在 recovery 里有没有被调用、为什么没有**。
-   需要拿到 `ipa.c` / `ipa_mhi_proxy.c`（本机目前只有 `ipa_qmi_service_vendor.c`）。
-3. **改 `ipam.ko`**，把 `:678` 的真实 QMI result 打出来，并让 `:451` 无条件报错。
+1. **查 `ipa_mhi_connect_pipe` 在 recovery 里有没有被调用、为什么没有。**
+   它是 `ipam` 的导出符号，是真正建立通道的函数；MPM ring 尺寸已经配好（见 §3），
+   所以缺的是「连接」而不是「配置」。需要拿到 `ipa.c` / `ipa_mhi_proxy.c`
+   （本机目前只有 `ipa_qmi_service_vendor.c`）。
+2. **改 `ipam.ko`**，把 `:678` 的真实 QMI result 打出来，并让 `:451` 无条件报错。
    唯一能回答「modem 到底接不接受第 1 步」的办法；代价是重建 vendor 内核模块
    （本机有 `build_ko_6118*.sh` 一类现成脚本）。
-4. 查 `ipa3_qmi_set_aggr_info`（`:2034`）的调用者——它是 AP 能主动发的 `MHI_PRIME_AGGR_INFO_REQ`。
-5. 兜底：`is_ssr_bootup`（`:609-615`，来自 `ipa3_uc_loaded_check()`）在 recovery 下的真实值。
+3. 查 `ipa3_qmi_set_aggr_info`（`:2034`）的调用者——它是 AP 能主动发的 `MHI_PRIME_AGGR_INFO_REQ`。
+4. 兜底：`is_ssr_bootup`（`:609-615`，来自 `ipa3_uc_loaded_check()`）在 recovery 下的真实值。
 
 ---
 
@@ -175,7 +176,7 @@ Skyward 能做的是**通过 `/dev/ipa` ioctl 触发驱动**，而不是接管�
 | `tlv2-*`、`tlv-run.log` | 原始 TLV dump 那一轮（地址问题结案） |
 | `flt12-*` | `FLT_EP=12`（pipe 6）那一轮 |
 | `act3-*` | `act=3` 修正验证那一轮 |
-| `sar-run.log`、`pm*.log`、`run*.log`、`ipa-watch*.txt` | 各轮运行日志 |
+| `sar-run.log`、`pm*.log`、`mpm-run.log`、`run*.log`、`ipa-watch*.txt` | 各轮运行日志 |
 | `dmesg-live11.txt`、`oops-report.txt`、`pmic-report.txt` | 第 11 轮实时落盘、oops 分区、PMIC PON |
 
 **已知最硬的一条现场记录**：`act3-dmesg-live.txt` 抓到了 modem 的崩溃原因
