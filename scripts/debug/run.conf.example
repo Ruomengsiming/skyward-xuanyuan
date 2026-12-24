@@ -1,0 +1,35 @@
+# Copy this to the device as
+#
+#   /data/local/tmp/skyward-debug/run.conf
+#
+# and dial-pmstats.sh reads it before it starts. One `name=value` per line; the
+# script sources it, so anything left out keeps the default written in the
+# script. Why a file and not arguments: the runners that start the script do not
+# all pass arguments through, and a run that quietly used the defaults instead
+# of what it was told is worse than one that failed.
+#
+# The values the script reads back are printed as the first line of run.log, so
+# a run always says which settings it actually used.
+
+# Name of the run; it becomes part of the directory name logs/<timestamp>-<NAME>.
+NAME=dial
+
+# How many times to try the call before giving up.
+MAXTRY=3
+
+# Which subscription to dial on. On this phone slot 1 can sit at
+# "is initializing (0 tries)" while slot 2 is ready, and the call is refused;
+# 2 is the one that has connected every time it was tried.
+SUB=2
+
+# Name the IPA client the filter rule is installed on, skipping the lookup.
+# Empty means the script looks for the client holding its idea of the downlink
+# pipe and falls back to the uplink client when nothing holds it. On this phone
+# that fallback is what happens, and the driver answers "ep not connected".
+FLTEP=
+
+# 1 = try to start /vendor/bin/qsap_sensors before the dial, 0 = do not.
+# On this phone it starts and then dies with "could not find sensors QMI
+# service", because a recovery runs no sensor HAL, so this is only useful when
+# that is being investigated.
+QSAP=0
