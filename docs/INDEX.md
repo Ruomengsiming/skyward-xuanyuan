@@ -21,7 +21,8 @@
 | 想确认这些结论有没有证据 | [verification.md](verification.md) |
 | 想知道发布前清掉了哪些敏感信息 | [privacy.md](privacy.md) |
 | 换机器接续、想知道上一轮做到哪与下一步做什么 | [handoff.md](handoff.md) |
-| 接着攻蜂窝下行，要最新取证与下一步 | [handoff-20261223-p1.md](handoff-20261223-p1.md) |
+| 接着攻蜂窝下行（当前主交接） | [handoff-xuanyuan-cellular.md](handoff-xuanyuan-cellular.md) |
+| 蜂窝下行的结论与证据汇总 | [cellular-downlink-results.md](cellular-downlink-results.md) |
 | 真机调试时不想因为复位丢掉日志 | [debug-logging.md](debug-logging.md) |
 
 ## 文档一览
@@ -35,7 +36,9 @@
 | [verification.md](verification.md) | 验证记录：单元测试、真实镜像 round-trip、真机加载实测、静态检查结果，以及尚未验证的部分 | 想核对结论的人 |
 | [privacy.md](privacy.md) | 发布前审计：被移除的内容、保留的内容及理由、审计方法与可复现命令 | 关心仓库卫生的人 |
 | [handoff.md](handoff.md) | 交接：环境与入口、已合入的改动、蜂窝与充电已确认的事实（含**被证伪的判据**）、SIM 与双卡现状、踩过的坑、下一步优先级 | 换机器继续开发的人 |
-| [handoff-20261223-p1.md](handoff-20261223-p1.md) | P1 下行专项交接（2026-12-23）：已排除的五个假设、Android 与 recovery 两侧的 IPA 表基线、方向转向「modem 没把下行送进 IPA」、本机未提交代码与十一条操作坑 | 接着攻下行的人 |
+| [handoff-xuanyuan-cellular.md](handoff-xuanyuan-cellular.md) | **蜂窝下行主交接**（2026-12-24 重写）：目标与现状、环境、硬约束、固定流程、已知结论、下一步、踩过的坑、日志落盘 | 接着攻下行的人 |
+| [cellular-downlink-results.md](cellular-downlink-results.md) | **蜂窝下行的唯一结论汇总**（2026-12-24 合并七份增量文档）：可依赖事实、已排除假设及证据、Android 参照值、因果链、作战顺序、红线 | 要查「这件事是不是已经试过」的人 |
+| [handoff-20261223-p1.md](handoff-20261223-p1.md) | P1 下行专项的**历史**记录（2026-12-23）。其中若干结论已被 2026-12-24 的取证推翻，开头有横幅说明；只作背景与操作坑清单 | 想知道来龙去脉的人 |
 | [debug-logging.md](debug-logging.md) | 真机调试的日志落盘方法：为什么落 `/data`、为什么必须 `sync`、开跑前与结束前的完整快照、系统日志的探测式采集、容量管理，以及在 xuanyuan 蜂窝调试里抓到崩溃那一刻的实证 | 要在真机上跑长任务的人 |
 
 ## 一分钟速览

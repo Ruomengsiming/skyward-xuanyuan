@@ -1,0 +1,183 @@
+# xuanyuan 蜂窝下行 — 当前状态与结论
+
+**最后更新**：2026-12-24（第 15 轮之后）。设备 `22ddc3a6`，小米 15 Ultra（xuanyuan / SM8750）。
+**这是唯一的结论汇总。** 过程性细节在原始日志里，不在这里重复。
+被推翻的结论一律标「已作废」并写明原因——不要复活它们。
+
+> **关于本文件**：它从开发机工作面同步而来。文中所指的 `raw/` 目录（约 8.8 MB 原始日志，
+> 66 个文件）**未纳入本仓库**——换机器时请从开发机一并拷过去，或按 §9 的文件名重新采集。
+
+---
+
+## 1. 一句话现状
+
+**上行通（包进了 IPA 硬件），下行恒为 0。根因在 modem 侧：IPA 的整条数据通路在 recovery 里
+从未被建立**——IPA 里没有任何已连接的端点，modem 自己数的收发双向都是 0。
+
+---
+
+## 2. 可依赖的事实
+
+| 事实 | 证据 | 出处 |
+|---|---|---|
+| 呼叫能建立 | `connected: the CMNET ... rmnet_skyward holds <addr> /32`，`radio=lte` 或 `5gnr` | 各轮 run.log |
+| 上行确实交给了 IPA | `rmnet_skyward tx_packets delta = 8~10`，`rmnet_ipa0` 同步增长 | 各轮 |
+| 上行停在 IPA | `hw_tx` / `tx_compl` 有计数，`sw_tx=0` | 各轮 s2 |
+| modem 双向都是 0 | `bearer-stats: rx_bytes 0 in rx_packets 0, tx_bytes 0 in tx_packets 0`（**8 次采样全 0**） | 各轮 |
+| IPA 无已连接端点 | pipe 6 / 12 / 22 全报 `ipa __ipa_add_flt_get_ep_idx:1207 ep not connected ep_idx=N` | `raw/flt12-*`、`raw/act3-*` |
+| 规则确实写进软件表 | `per-ep: {6:1}`、`rt_tbl_idx: {12:1}` | 同上 |
+| IPA 平台驱动全部绑定 | `3e00000.qcom,ipa → ipa`、`soc:qcom,msm_gsi → gsi`、`soc:qcom,rmnet-ipa → rmnet_ipa3`，与 Android 一致 | 各轮 s1 |
+| QMI 握手停在第 3 步 | dmesg 只有 `Sending QMI_IPA_INIT_MODEM_DRIVER_REQ_V01` / `... response received`，之后无任何 QMI_IPA 日志 | 各轮 |
+
+### 必须记住的一处认知修正
+
+`:678` 的 `pr_info("...response received")` 打印在 `:679 ipa3_check_qmi_response()` **之前**，
+而后者只在 `ipa3_rmnet_ctx.ipa_rmnet_ssr` 为真时报错、否则把失败**静默吞成 `return 0`**。
+
+**所以那两行 dmesg 既不能证明 modem 接受了第 1 步，也不能证明没走 `BUG()`。**
+「没有 `IPAWANERR` = 成功」是错的。
+
+---
+
+## 3. 已排除的假设（别再试）
+
+| 假设 | 为什么排除 | 出处 |
+|---|---|---|
+| `/sys/bus/mhi` 设备没被创建 | IPA↔modem 不走那个 MHI（那是 WiFi 芯片 `cnss2` 的，PCIe `00:01:00.0`）。Android 上 `mhi` 的 holders 里没有 `ipam`，`ipam` 的 holders 里也没有 `mhi` | `raw/mhi-probe*.txt`、`raw/android-mhi-sample.txt` |
+| IP 地址解析错位 / 是垃圾 | 给 WDS `0x002D` 加了原始 TLV dump，7 个 TLV 按边界拆开完全自洽（49 字节）；Android 正常态同样拿 CGNAT 内部地址 | `raw/tlv2-*` |
+| `DOWNLINK_PIPE=10` 应改成 22 | 用 `FLT_EP` 试过 pipe 22 和 pipe 6，同样 `ep not connected`。不是选错 pipe，是没有已连接端点 | `raw/flt12-*` |
+| 过滤规则动作码写错 | 曾是**真 bug**（`act:0` = 异常通道，应为 `3` = 路由），已修并在设备上验证读回 `act:3`。但下行不变——包根本没到 IPA | `raw/act3-*` |
+| SAR 守护进程缺失导致失败 | `/vendor/bin/qsap_sensors` 在 recovery 能启动但随即退出：`FATAL: could not find sensors QMI service`（缺 sensor HAL） | `raw/qsap-*` |
+| Smart Transmit assert 导致下行 0 | 有一轮完整跑完**没有** assert，下行仍为 0。它是间歇性副作用 | `raw/sar-*` |
+| 抬高 IPA 日志级别能看 QMI result | 无模块参数；`ipc_logging/ipa` 含 `qmi` 的行数在**正常 Android 里也是 0** | `raw/android-ipa-knobs.txt` |
+| 判据：`wan_rx` / `mhip_gsi_stats` / `hw_stats/drop` / `active_clients` | 在**健康 Android 上同样是 0**（`active_clients` 实测是 1~2，旧记录写 0 是错的） | `raw/android-ipa-live.txt` |
+| 判据：`ipa/msg` 表 | Android 正常态也全 `W:0 R:0`，无区分力 | `raw/android-ipa-knobs.txt` |
+
+**唯一有区分力的下行判据是 `rmnet_*` 的 `rx_packets`。**
+
+---
+
+## 4. Android 侧的参照值（工作样本，用来对比）
+
+| 项 | 值 |
+|---|---|
+| 蜂窝接口地址 | `rmnet_data2` = `100.118.56.77/32`（CGNAT `100.64/10`），**无显式网关** |
+| 默认路由 | `default via 100.118.56.77 dev rmnet_data2 table rmnet_data2`（网关 = 自身地址，与 recovery 相同） |
+| 路由方式 | 策略路由：`ip rule` 20+ 条 + per-interface 表；**main 表是空的** |
+| 下行过滤规则 | `ep_idx:6 rule_idx:1 act:3 rt_tbl_idx:-1`（v4 与 v6 各一条） |
+| IPA 客户端表 | 12 项，含 `WAN_COAL_CONS`(pipe 23)、`WAN_LOW_LAT_CONS`(32)、`WAN_LOW_LAT_DATA_CONS`(33)、`wdi`、`wdi_ctrl`；**蜂窝数据关闭时也常驻** |
+| `con_clnt_bmap` | `0x11824657`（稳定，与呼叫状态无关） |
+| `act_clnt` | 0~2 |
+| MPM（MHI Prime）ring 配置 | `RING_SIZE_DL=16`、`RING_SIZE_UL=6`、`TETH_AGGR_SIZE=24`、`UC_THRESH=4`、`hw_type=24`（只读节点） |
+| 模块 | `ipam`(4.5 MB, 26 holders) + `ipanetm`(16 KB) + `rmnet_*` + `gsim`；`mhi` 只被 `cnss2`/`qrtr_mhi`/`mhi_dev_*` 持有 |
+| IPA debugfs | 48 个条目，**没有** `uc_stats` / `mhi_uc_stats` / `ep_mapping`（recovery 里也没有，不是差异） |
+
+### `ipa_mhi_proxy` 确实在 `ipam` 里
+
+`/proc/kallsyms` 有 94 行含 `ipa_mhi`，关键的是导出符号：
+
+```
+__ksymtab_ipa_mhi_start / ipa_mhi_connect_pipe / ipa_mhi_disconnect_pipe   ← 导出
+ipa_mhi_wq_notify_ready / ipa_mhi_notify_ready_work                        ← 「通知就绪」的 worker
+ipa_mhi_state_str / ipa_mhi_channel_state_str / ipa_mhi_debugfs_stats      ← 状态机与 dump
+```
+
+`ipa_mhi_connect_pipe` 就是**真正建立通道**的函数。`imp_handle_*` 在 kallsyms 里 0 命中
+（静态符号），不能据此判断 NULL。
+
+---
+
+## 5. 「MHI」这个名字的真相
+
+本机上 IPA 与 modem 的通道**不叫 `/sys/bus/mhi`**。它在 IPA 自己的客户端类型里：
+`IPA_CLIENT_MHI_PRIME_TETH_PROD/CONS`、`IPA_CLIENT_MHI_PRIME_RMNET_PROD/CONS`，
+跑在 **GSI** 硬件上，统计文件是 `mhip_gsi_stats`。vendor 源码里的
+`DATA_IC_TYPE_MHI_PRIME_V01` 就是它。
+
+---
+
+## 6. 剩下的唯一线索与因果链
+
+**除第一步外，握手的每一步都是 modem 发起。**
+
+| 消息 | 方向 | vendor 源码位置 |
+|---|---|---|
+| `INIT_MODEM_DRIVER_REQ` | AP → modem | `:499` / `:663` |
+| `INIT_MODEM_DRIVER_CMPLT_REQ` | **modem → AP** | `server_handlers[]` `:1663`（注册了两次） |
+| `INDICATION_REGISTER_REQ` | **modem → AP** | `:1633` |
+| `CONFIG_REQ` | **modem → AP** | `:1654` |
+| `MHI_ALLOC_CHANNEL_REQ` | **modem → AP** | `:1679` → `ipa3_handle_mhi_alloc_channel_req` `:301` |
+| `MHI_CLK_VOTE_REQ` | **modem → AP** | `:1687` → `ipa3_handle_mhi_vote_req` `:334` |
+| `MASTER_DRIVER_INIT_COMPLETE_IND` | AP → modem | `:1557`（需两个标志都为真） |
+| `MHI_READY_IND` | AP → modem | `:2210`，本文件内**无调用点** |
+| `MHI_PRIME_AGGR_INFO_REQ` | AP → modem | `:2034`，本文件内**无调用点** |
+
+三个关键机制：
+
+1. **可能致命的静默停顿**：处理 `MHI_ALLOC_CHANNEL_REQ` / `MHI_CLK_VOTE_REQ` 的两个函数通过
+   函数指针转给 `ipa_mhi_proxy`；**指针为 NULL 时直接 return、不回任何响应**（`:314`、`:393`）。
+   proxy 没初始化 → modem 的「给我分配通道」请求石沉大海。
+
+2. **鸡生蛋的环**：`MHI_READY_IND` 发给 `client_sq`，而 `client_sq` 唯一写入点在
+   `ipa3_handle_indication_req`（`:102`）——必须先收到 modem 的 `INDICATION_REGISTER_REQ`。
+   代码没为它做兜底（对比 `MASTER_DRIVER_INIT_COMPLETE_IND` 两种先后顺序都有处理）。
+
+3. **AP 侧的 QMI server 已经注册成功**（用控制流排除法证明：`:663`/`:678` 能打印 ⇒ 唯一调用点
+   执行过 ⇒ `ipa_q6_clnt` 非空 ⇒ 没走失败 goto ⇒ `qmi_add_server(0x31, 1, 1)` 成功）。
+   所以「server 没注册」已排除。
+
+### 一个想错了的方向（已更正）
+
+~~在 Skyward 里实现 QMI server 来收 modem 的请求~~——**错的**。recovery 里注册 A5 server 的是
+vendor 驱动 `ipam` 自己，modem 的请求投给它；Skyward 再注册只会冲突。
+Skyward 能做的是**通过 `/dev/ipa` ioctl 触发驱动**，而不是接管协议。
+（顺带确认：Skyward 的 QMI 是纯 client，modem 主动发来的请求在 `qmi.rs:337-340` 被丢弃；
+`ipa.rs` 只有 6 个 ioctl，全是规则/路由/端点映射，无通道建立类。）
+
+---
+
+## 7. 下一阶段的作战顺序
+
+1. **在 recovery 里读 5 个 MPM 节点**，与 Android 的 `16/6/24/4` 对比。零成本；
+   若为 0 或读不出，就是「ring 从未配置」的直接证据，比 `ep not connected` 更靠近原因。
+2. **查 `ipa_mhi_connect_pipe` 在 recovery 里有没有被调用、为什么没有**。
+   需要拿到 `ipa.c` / `ipa_mhi_proxy.c`（本机目前只有 `ipa_qmi_service_vendor.c`）。
+3. **改 `ipam.ko`**，把 `:678` 的真实 QMI result 打出来，并让 `:451` 无条件报错。
+   唯一能回答「modem 到底接不接受第 1 步」的办法；代价是重建 vendor 内核模块
+   （本机有 `build_ko_6118*.sh` 一类现成脚本）。
+4. 查 `ipa3_qmi_set_aggr_info`（`:2034`）的调用者——它是 AP 能主动发的 `MHI_PRIME_AGGR_INFO_REQ`。
+5. 兜底：`is_ssr_bootup`（`:609-615`，来自 `ipa3_uc_loaded_check()`）在 recovery 下的真实值。
+
+---
+
+## 8. 红线
+
+- **禁读** `/sys/kernel/debug/ipa/{ip4_rt, ip4_rt_hw, ip6_rt_hw}` —— 读一次内核崩机。
+  `ip4_rt` 已从代码的 `TABLES` 常量里删除。`ip4_flt` / `ip6_flt` 安全（读一次把表写进内核日志）。
+- **禁 `dmesg -c`**（清空环形缓冲区 = 销毁证据）。
+- **禁直写 `/dev/block/by-name/*`**（连 `dd if=` 纯读也会被拦）。
+- **调试产物落 `/data/local/tmp/skyward-debug/`**，不落 `/tmp`（tmpfs，复位即丢）。
+- **另一台设备 `7395f737`（MIX 4）绝不要碰**；所有命令显式带 `-s 22ddc3a6`。
+- 每次进 recovery 后、**执行任何操作之前**，先用 `question` 推选项等用户确认 `/data` 解密。
+
+---
+
+## 9. 原始证据索引（`raw/`）
+
+| 文件 | 内容 |
+|---|---|
+| `mhi-probe.txt`、`mhi-probe2.txt`、`android-mhi-sample.txt` | MHI 排查：recovery 干净态 vs Android 正常态 |
+| `android-dmesg-full.txt` | Android 完整 dmesg（缓冲区已回卷，从 uptime 4455 起） |
+| `android-ipa-live.txt`、`android-addr-*.txt`、`android-route-qrtr.txt` | Android 的地址、路由、IPA 计数 |
+| `android-flt-table.txt` | **Android 的过滤表原件**（`act:3` 参照） |
+| `android-ipa-knobs.txt`、`android-ipa-mhi-proxy.txt`、`android-ipa-mhi-state.txt` | 日志开关排查、`ipa_mhi_proxy` 符号、MPM ring 参照值 |
+| `android-sar-probe*.txt`、`qsap-*` | SAR / Smart Transmit 排查 |
+| `tlv2-*`、`tlv-run.log` | 原始 TLV dump 那一轮（地址问题结案） |
+| `flt12-*` | `FLT_EP=12`（pipe 6）那一轮 |
+| `act3-*` | `act=3` 修正验证那一轮 |
+| `sar-run.log`、`pm*.log`、`run*.log`、`ipa-watch*.txt` | 各轮运行日志 |
+| `dmesg-live11.txt`、`oops-report.txt`、`pmic-report.txt` | 第 11 轮实时落盘、oops 分区、PMIC PON |
+
+**已知最硬的一条现场记录**：`act3-dmesg-live.txt` 抓到了 modem 的崩溃原因
+`rtsar_framework.c:3546:Smart Transmit License Check Failure Code (1, 1, 1)`——
+前十一轮全部错过，因为日志没有持续落盘。方法见仓库 `docs/debug-logging.md`。
