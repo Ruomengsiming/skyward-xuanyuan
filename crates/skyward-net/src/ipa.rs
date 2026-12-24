@@ -648,16 +648,17 @@ impl Ipa {
 /// holds is what says whether the rules are in the hardware at all.
 const FILTER_TABLE: &str = "/sys/kernel/debug/ipa/ip4_flt";
 
-/// The two files that dump the tables as the driver holds them.
+/// The file that dumps the table as the driver holds it.
 ///
-/// Reading one writes the whole table to the kernel's log and returns nothing
+/// Reading it writes the whole table to the kernel's log and returns nothing
 /// at all, which is not a failure: a run's log is where the table before the
 /// rules were added is read from afterwards, and the empty answer is what
 /// that looks like from here.
-const TABLES: [(&str, &str); 2] = [
-    (FILTER_TABLE, "the v4 filter table"),
-    ("/sys/kernel/debug/ipa/ip4_rt", "the v4 routing table"),
-];
+///
+/// The v4 routing table is not dumped with it: reading `ip4_rt` restarts this
+/// kernel on the phone's own system, and the rules a run has to know about are
+/// the ones in the filter table.
+const TABLES: [(&str, &str); 1] = [(FILTER_TABLE, "the v4 filter table")];
 
 /// Write the tables as they are now to the kernel's log, saying so.
 ///

@@ -193,10 +193,19 @@ const PORT_ID: u8 = 0x17;
 /// The request that takes the port back. Its own description gives it no
 /// input: the port it closes is the one the mapper holds for this client.
 const CLOSE_PORT: u16 = 0x0021;
-/// The aggregation the channel is programmed with, the formats it takes, and
-/// the most an aggregation carries.
-const AGGREGATION: u32 = 0x1e;
-const FORMATS: u32 = 0x3e;
+/// The two format bitmaps the channel is programmed with, and the most an
+/// aggregation carries. They are RMNET's own bitmaps and not counts:
+/// `RMNET_IOCTL_SET_EGRESS_DATA_FORMAT` takes the uplink one and
+/// `RMNET_IOCTL_SET_INGRESS_DATA_FORMAT` the downlink one.
+///
+/// The downlink one deliberately leaves `AGG_DATA` (1 << 5) clear. That bit is
+/// what tells the driver to stop deaggregating in the IPA and hand the
+/// aggregated packets up instead, while the link this build makes asks for
+/// `RMNET_FLAGS_INGRESS_DEAGGREGATION`: the two together leave nobody to take
+/// the aggregation apart, and a downlink that arrives that way is dropped with
+/// nothing counted on the link.
+const EGRESS_FORMATS: u32 = 0x1e;
+const INGRESS_FORMATS: u32 = 0x1e;
 const MAX_DATAGRAMS: u32 = 32;
 const MAX_SIZE: u32 = 16384;
 /// The link the call's packets are carried on. It is made for this run and
@@ -414,7 +423,7 @@ fn dialing(
     if step("bearer-stats", || bearer_stats(&services)).is_err() {
         told("bearer-stats: the dial carries on without the modem's counters");
     }
-    hold();
+    hold(services);
     Ok(())
 }
 
@@ -425,14 +434,87 @@ fn dialing(
 /// link down on the way out, and what a run outside the phone has to measure
 /// has to be measured before that. Unset, empty, not a number, or zero is the
 /// run it has always been.
-fn hold() {
+///
+/// While it is held the modem's own counters are read every 15 s, so that two
+/// samples taken around a ping tell an uplink that never left from a downlink
+/// that never came back. A sample the modem does not answer is given up on
+/// rather than waited for, and one of those ends the readings: the window this
+/// hook keeps open is the dial's, and the run outside has to be able to end it.
+fn hold(services: Services) {
     let Ok(named) = std::env::var("SKYWARD_CELLULAR_HOLD_SECS") else { return };
     let Ok(secs) = named.trim().parse::<u64>() else { return };
     if secs == 0 {
         return;
     }
     told(&format!("hold: the call is kept for {secs}s, the link stays up until then"));
-    std::thread::sleep(Duration::from_secs(secs));
+    // Every 15 s read what the modem itself counted: the script outside is
+    // pinging during this window, and two samples taken around it are what
+    // separate an uplink that never left from a downlink that never came
+    // back. Only the client holding the call can read the live counters, so
+    // this has to happen inside the dial process.
+    const EVERY: u64 = 15;
+    // How long one reading is waited for before it is abandoned: long enough
+    // for a reply the modem does send, short enough that this sample's line is
+    // still said inside the sample's own 15 s.
+    const GIVEN: Duration = Duration::from_secs(5);
+    let mut left = secs;
+    let mut seen = 0;
+    let mut held = Some(services);
+    while left > 0 {
+        let wait = left.min(EVERY);
+        std::thread::sleep(Duration::from_secs(wait));
+        left -= wait;
+        seen += 1;
+        let Some(services) = held.take() else {
+            told(&format!(
+                "hold: sample {seen} ({left}s left): not taken, an earlier reading was never answered"
+            ));
+            continue;
+        };
+        let (reading, back) = sample(services, GIVEN);
+        let reading = reading.unwrap_or_else(|e| format!("a reading that was not taken ({e:#})"));
+        told(&format!("hold: sample {seen} ({left}s left): {reading}"));
+        held = back;
+    }
+}
+
+/// One reading of the modem's counters, waited for no longer than `within`, and
+/// the dial's socket handed back for the next one.
+///
+/// The request carries a timeout of its own, and what that covers is a reply
+/// that does not come. What it cannot cover is a send or a receive the kernel
+/// has stuck on: those never come back to be timed out, and a thread calling
+/// one waits on it for ever. So the reading is taken on a thread of its own and
+/// abandoned at `within` — the thread is let go, and the dial's socket with it,
+/// which ends the readings rather than the window.
+fn sample(services: Services, within: Duration) -> (Result<String>, Option<Services>) {
+    let started = std::thread::Builder::new()
+        .name(String::from("hold-sample"))
+        .spawn(move || {
+            let reading = bearer_stats(&services);
+            (services, reading)
+        });
+    let handle = match started {
+        Ok(handle) => handle,
+        Err(e) => return (Err(anyhow!("no thread to take the reading on: {e}")), None),
+    };
+    let until = Instant::now() + within;
+    while !handle.is_finished() && Instant::now() < until {
+        std::thread::sleep(POLL);
+    }
+    if !handle.is_finished() {
+        return (
+            Err(anyhow!(
+                "the modem answered nothing within {} s, so the reading is abandoned",
+                within.as_secs()
+            )),
+            None,
+        );
+    }
+    match handle.join() {
+        Ok((services, reading)) => (reading, Some(services)),
+        Err(_) => (Err(anyhow!("the thread that took the reading panicked")), None),
+    }
 }
 
 /// Say what the data path looks like now, for a run that did not make it:
@@ -3467,7 +3549,14 @@ fn runtime_settings(services: &Services) -> Result<qmi::Runtime> {
     let mut c = services.client();
     let mut body = Vec::new();
     tlv(&mut body, 0x10, &REQUESTED_SETTINGS.to_le_bytes());
-    let reply = ask(&mut c, wds, 0x002d, &body, REPLY).context("WDS GetRuntimeSettings")?;
+    let reply =
+        ask_told(&mut c, wds, 0x002d, &body, REPLY, "WDS GetRuntimeSettings").context("WDS GetRuntimeSettings")?;
+    // The address this call is given has come out as a new one on every run,
+    // and the only way to tell a modem that hands out such an address from a
+    // reader that reads the wrong bytes is to hold the bytes it sent. The body
+    // is said whole and in the order it came, since a TLV read off its own
+    // boundary still parses and still names a number.
+    told(&format!("WDS GetRuntimeSettings body: {}", hex::encode(&reply)));
     qmi::runtime(&reply).ok_or_else(|| {
         anyhow!(
             "the modem named no address or no router for the call, which is a call no packet comes back from: {}",
@@ -3528,8 +3617,8 @@ fn address(settings: &qmi::Runtime) -> Result<String> {
 /// The mux registration is the one that has to succeed: without it the packets
 /// are handed to a link that is not there, and the call carries nothing.
 fn programme(ipa: &str) -> Result<String> {
-    let aggregation = rmnet::ipa(ipa, [rmnet::IPA_AGGREGATION, AGGREGATION, 0, 0, 0, 0])?;
-    let formats = rmnet::ipa(ipa, [rmnet::IPA_FORMATS, FORMATS, MAX_SIZE, MAX_DATAGRAMS, 0, 0])?;
+    let aggregation = rmnet::ipa(ipa, [rmnet::IPA_AGGREGATION, EGRESS_FORMATS, 0, 0, 0, 0])?;
+    let formats = rmnet::ipa(ipa, [rmnet::IPA_FORMATS, INGRESS_FORMATS, MAX_SIZE, MAX_DATAGRAMS, 0, 0])?;
     let mut words = [rmnet::IPA_REGISTER, u32::from(MUX_ID), 0, 0, 0, 0];
     let mut name = [0u8; 16];
     ensure!(LINK.len() < name.len(), "{LINK} is too long a name for the driver to be handed");
