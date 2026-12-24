@@ -46,7 +46,7 @@
 | `/sys/bus/mhi` 设备没被创建 | IPA↔modem 不走那个 MHI（那是 WiFi 芯片 `cnss2` 的，PCIe `00:01:00.0`）。Android 上 `mhi` 的 holders 里没有 `ipam`，`ipam` 的 holders 里也没有 `mhi` | `raw/mhi-probe*.txt`、`raw/android-mhi-sample.txt` |
 | IP 地址解析错位 / 是垃圾 | 给 WDS `0x002D` 加了原始 TLV dump，7 个 TLV 按边界拆开完全自洽（49 字节）；Android 正常态同样拿 CGNAT 内部地址 | `raw/tlv2-*` |
 | `DOWNLINK_PIPE=10` 应改成 22 | 用 `FLT_EP` 试过 pipe 22 和 pipe 6，同样 `ep not connected`。不是选错 pipe，是没有已连接端点 | `raw/flt12-*` |
-| 过滤规则动作码写错 | 曾是**真 bug**（`act:0` = 异常通道，应为 `3` = 路由），已修并在设备上验证读回 `act:3`。但下行不变——包根本没到 IPA | `raw/act3-*` |
+| 过滤规则动作码 | `enum ipa_flt_action` 只有 4 项：routing=0、src_nat=1、dst_nat=2、exception=3，与硬件字段一一对应（三个独立源码树一致）。**代码原本的 0 是对的**；曾一度改成 3 并在设备上读回 `act:3`，**已回滚**。Android 那条 `act:3 rt_tbl_idx:-1` 是异常规则、走默认输出管道，不是我们这种命名路由表的规则 | `raw/act3-*` |
 | SAR 守护进程缺失导致失败 | `/vendor/bin/qsap_sensors` 在 recovery 能启动但随即退出：`FATAL: could not find sensors QMI service`（缺 sensor HAL） | `raw/qsap-*` |
 | Smart Transmit assert 导致下行 0 | 有一轮完整跑完**没有** assert，下行仍为 0。它是间歇性副作用 | `raw/sar-*` |
 | 抬高 IPA 日志级别能看 QMI result | 无模块参数；`ipc_logging/ipa` 含 `qmi` 的行数在**正常 Android 里也是 0** | `raw/android-ipa-knobs.txt` |
@@ -96,6 +96,26 @@ ipa_mhi_state_str / ipa_mhi_channel_state_str / ipa_mhi_debugfs_stats      ← �
 `DATA_IC_TYPE_MHI_PRIME_V01` 就是它。
 
 ---
+
+## 5.5 驱动源码在哪（2026-12-24 找到）
+
+`ipam.ko` 的上游源码以前没有，现在有了：
+
+| 仓库 | 内容 | 用途 |
+|---|---|---|
+| `Dodge-CLO/android_kernel_oneplus_sm8750-modules` | **SM8750** 完整 `dataipa` 源码（`msm_ipa.h` 121 KB、`ipa_i.h` 117 KB、`ipa.c` 349 KB、`ipa_qmi_service.c` 94.6 KB、`ipa_mhi_proxy.c` 31 KB、`ipa_mpm.c` 100 KB），IPA 硬件 5.5 | **首选**。分支 `celerity-6.12` 是 6.12 移植，与机上 6.6.118 有 API 代差，引用前核对 |
+| `dada-aosp/kernel_xiaomi_sm8750-modules` | 同一份 `dataipa`（分支 `clo-17`），含 `ipahal_fltrt.c` | 交叉验证 |
+| `crdroidandroid/android_vendor_qcom_opensource_dataipa` | sm8650 版（分支 `15.0-caf-sm8650`），枚举与映射与上面相同 | 结构参照 |
+
+有用的附带事实：
+
+- `ipam.ko` 由 `ipa.c` + `ipahal` + `ipa_clients` 头文件构成；`ipanetm.ko` 只有 `ipa_net.c`，依赖 `ipam`。
+- 驱动自己装下行规则的示例是 `ipa_flt.c` 的 `ipa3_install_dl_opt_wdi_dpath_flt_rules`，用的是
+  `IPA_PASS_TO_ROUTING` + `rt_tbl_idx`。
+- `__ipa_validate_flt_rule`（`ipa_flt.c:873`）对 `IPA_PASS_TO_EXCEPTION` 强制 `rt_tbl_idx == 0`。
+- `ipa_debugfs.c` 的 `ip4_flt` 打印**软件表**（用户态原值）；`flt_v4_hw` 才是硬件回读。
+
+`Linux-6.6.y-StrelitziaApus-Xiaomi-SM8750` 里**没有**下游 IPA，只有主线 `drivers/net/ipa`，对本问题无用。
 
 ## 6. 剩下的唯一线索与因果链
 
