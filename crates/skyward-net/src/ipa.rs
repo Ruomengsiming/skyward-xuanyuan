@@ -62,7 +62,13 @@ pub const V6: u32 = 1;
 
 /// Pass the packet to the routing table the rule names, which is what a
 /// catch-all rule for the downlink is for.
-const IPA_PASS_TO_ROUTING: u32 = 0;
+///
+/// The number is the driver's `enum ipa_flt_action`, in which 0 is the exception
+/// path and 3 is routing. A rule installed with 0 tells the hardware to hand the
+/// downlink to the exception pipe instead of routing it, which is the opposite
+/// of what the rule is for. The table a working Android holds on this phone has
+/// the same rule, on the same endpoint, with 3.
+const IPA_PASS_TO_ROUTING: u32 = 3;
 
 /// The driver's own clients, by the numbers it gives them. The names are the
 /// header's, not this module's: a rule is installed on the pipe of one of
