@@ -158,7 +158,7 @@ ndk cargo clippy --locked --workspace --all-targets \
 | `clang-21: error: no input files` | NDK 的符号链接被解压成了文本文件（§2a） |
 | `ring` / `zstd-sys` 构建脚本失败 | 没设带连字符的 `CC_aarch64-linux-android`（§2b） |
 | `Permission denied` 执行 clang | 解压时丢了执行位，`chmod -R u+x` |
-| `Could not resolve host: index.crates.io`（WSL） | WSL 的 DNS 代理失效；在 `/etc/resolv.conf` 写 `nameserver 8.8.8.8` |
+| `Could not resolve host: index.crates.io`（WSL） | 先确认**路由器的全局代理**在跑。**红线：不要改 `/etc/resolv.conf`、`/etc/wsl.conf` 或代理环境变量**——本机走路由器全局代理，改本地网络配置只会打断它 |
 | 文案构建报 `xx.toml lacks what en.toml has` | 新文案没同步到全部语言文件 |
 
 ## 8. CI 自动产出

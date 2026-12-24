@@ -90,11 +90,11 @@ else
     warn "要烤入 token：把文件放好并设 SKYWARD_TOKEN_FILE=<路径>"
 fi
 
-say "网络（WSL 的 DNS 每次重启会失效）"
+say "网络（WSL 走宿主的代理）"
 if getent hosts static.crates.io >/dev/null 2>&1; then
     ok "DNS 可用"
 else
-    bad "DNS 不可用 —— wsl -u root -- bash -c \"printf 'nameserver 8.8.8.8\\n' > /etc/resolv.conf\""
+    bad "DNS 不可用 —— 先确认宿主代理在跑。红线：不要改 /etc/resolv.conf 或 /etc/wsl.conf，那会打断代理"
 fi
 
 say "仓库"
