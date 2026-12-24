@@ -31,11 +31,18 @@
 
 ### 必须记住的一处认知修正
 
-`:678` 的 `pr_info("...response received")` 打印在 `:679 ipa3_check_qmi_response()` **之前**，
-而后者只在 `ipa3_rmnet_ctx.ipa_rmnet_ssr` 为真时报错、否则把失败**静默吞成 `return 0`**。
+那句 `pr_info("...response received")` 打印在 `ipa3_check_qmi_response()` **之前**。后者在 SM8750 源码里是
+`ipa_qmi_service.c:516-546`，行为分两支：
 
-**所以那两行 dmesg 既不能证明 modem 接受了第 1 步，也不能证明没走 `BUG()`。**
-「没有 `IPAWANERR` = 成功」是错的。
+- `rc < 0`（发送/超时层面的失败）→ **无论 `ipa_rmnet_ssr` 与否都打日志并返回 rc**；
+- `rc >= 0` 但 QMI result 非零 → 只有 `ipa3_rmnet_ctx.ipa_rmnet_ssr` 为真才报错，
+  否则**静默吞成 `return 0`**。
+
+**所以那两行 dmesg 不能证明 modem 接受了第 1 步。**「没有 `IPAWANERR` = 成功」是错的——
+准确说法是「QMI result 非零且 `rc` 非负时会被吞掉」。
+
+> 行号以 SM8750 的 94.6 KB 版本为准。本机早前用过的那份 67 KB 版本行号不同，
+> 且其中一条结论（`INIT_MODEM_DRIVER_CMPLT_REQ` 重复注册两次）**在 SM8750 上不成立**——它只注册一次。
 
 ---
 
@@ -139,9 +146,14 @@ ipa_mhi_state_str / ipa_mhi_channel_state_str / ipa_mhi_debugfs_stats      ← �
    函数指针转给 `ipa_mhi_proxy`；**指针为 NULL 时直接 return、不回任何响应**（`:314`、`:393`）。
    proxy 没初始化 → modem 的「给我分配通道」请求石沉大海。
 
-2. **鸡生蛋的环**：`MHI_READY_IND` 发给 `client_sq`，而 `client_sq` 唯一写入点在
-   `ipa3_handle_indication_req`（`:102`）——必须先收到 modem 的 `INDICATION_REGISTER_REQ`。
-   代码没为它做兜底（对比 `MASTER_DRIVER_INIT_COMPLETE_IND` 两种先后顺序都有处理）。
+2. **`MHI_READY_IND` 依赖 `client_sq`，而它在无 WLAN 的场景下只能来自 modem**：
+   `ipa3_qmi_send_mhi_ready_indication` 发给 `&ipa3_qmi_ctx->client_sq`。`client_sq` 在 SM8750 源码里
+   有 **6 处写入点**——`ipa3_handle_indication_req`，以及 5 处都在 **WLAN 数据通道 handler**
+   （`add_filter` / `remove_filter` / `wlan_ctrl_pkt_rcvd` / `add_ctrl_filter` / `remove_ctrl_filter`）。
+   所以「必须先收到 modem 的 `INDICATION_REGISTER_REQ`」在**没有 WLAN 流量的 recovery 里**成立，
+   但不是绝对的。代码没有为它做兜底（对比 `MASTER_DRIVER_INIT_COMPLETE_IND` 两种先后顺序都有处理）。
+
+   > 更正：早前从一份 67 KB 的旧版 `ipa_qmi_service.c` 得出的「`client_sq` 唯一写入点」不成立。
 
 3. **AP 侧的 QMI server 已经注册成功**（用控制流排除法证明：`:663`/`:678` 能打印 ⇒ 唯一调用点
    执行过 ⇒ `ipa_q6_clnt` 非空 ⇒ 没走失败 goto ⇒ `qmi_add_server(0x31, 1, 1)` 成功）。
