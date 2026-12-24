@@ -58,6 +58,7 @@
 | Smart Transmit assert 导致下行 0 | 有一轮完整跑完**没有** assert，下行仍为 0。它是间歇性副作用 | `raw/sar-*` |
 | 抬高 IPA 日志级别能看 QMI result | 无模块参数；`ipc_logging/ipa` 含 `qmi` 的行数在**正常 Android 里也是 0** | `raw/android-ipa-knobs.txt` |
 | MPM（MHI Prime）ring 从未被配置 | **recovery 与 Android 完全相同**：`RING_SIZE_DL=16`、`RING_SIZE_UL=6`、`TETH_AGGR_SIZE=24`、`UC_THRESH=4`、`hw_type=24`，三个阶段快照都是这个值 | `raw/mpm-run.log` |
+| MHI proxy 链（`MHI_READY_IND` → `MHI_ALLOC_CHANNEL` → 建链） | **这台手机不用它**：`ipa3_ctx->ipa_mhi_proxy` 唯一赋值点读 DT 的 `qcom,ipa-mhi-proxy`，默认 false；recovery 与 Android 的 DTB 里**都没有**这个属性，所以整条链的总闸关着 | `raw/android-dt-mhi.txt` |
 | 判据：`wan_rx` / `mhip_gsi_stats` / `hw_stats/drop` / `active_clients` | 在**健康 Android 上同样是 0**（`active_clients` 实测是 1~2，旧记录写 0 是错的） | `raw/android-ipa-live.txt` |
 | 判据：`ipa/msg` 表 | Android 正常态也全 `W:0 R:0`，无区分力 | `raw/android-ipa-knobs.txt` |
 
@@ -125,6 +126,37 @@ ipa_mhi_state_str / ipa_mhi_channel_state_str / ipa_mhi_debugfs_stats      ← �
 `Linux-6.6.y-StrelitziaApus-Xiaomi-SM8750` 里**没有**下游 IPA，只有主线 `drivers/net/ipa`，对本问题无用。
 
 ## 6. 剩下的唯一线索与因果链
+
+### 6.0 先排除：MHI proxy 这条路在这台机器上不用（2026-12-24 定案）
+
+`ipa3_ctx->ipa_mhi_proxy` 全仓**只有一个赋值点**（`ipa.c:9363`，在 `ipa3_pre_init()` 里），来源：
+
+```c
+ipa_drv_res->ipa_mhi_proxy =
+    of_property_read_bool(pdev->dev.of_node, "qcom,ipa-mhi-proxy");
+```
+
+**默认 `false`**（`ipa3_res = {0,}` + `kzalloc`，属性缺失即 false）。而这个开关是整条 MHI proxy 链的总闸：
+`rmnet_ipa.c:5768` 里 `if (ipa3_ctx->ipa_mhi_proxy) imp_handle_modem_ready();` —— 关着，就没人调
+`platform_driver_register` / `mhi_driver_register` / `imp_mhi_probe_cb` / `imp_mhi_trigger_ready_ind`，
+也就不会有 `MHI_READY_IND`，modem 也不会发 `MHI_ALLOC_CHANNEL_REQ`。
+
+**实测两边的 DTB 都没有这个属性**：
+
+| 属性 | recovery `/proc/device-tree` | Android `/proc/device-tree` |
+|---|---|---|
+| `qcom,ipa-mhi-proxy` | 无 | **无** |
+| `qcom,use-ipa-in-mhi-mode`（→ `ipa_config_is_mhi`） | 无 | **无** |
+| `qcom,mhi-event-ring-id-limits` | 有 | 有（`[9, 11]`） |
+| `qcom,ipa-hw-ver` | 有 | 有（`24`，与 debugfs `hw_type=24` 一致） |
+
+**结论：不是「recovery 少了什么」，是这台手机本来就不走 MHI proxy。**
+之前追的 `MHI_READY_IND` → `MHI_ALLOC_CHANNEL` → `mhi_prepare_for_transfer` 那条链**全部作废**，
+不要再往上面投入。
+
+下面这张 QMI 表仍然有效（它是普通 IPA QMI，与 proxy 无关），但标了 † 的两行在本机上不适用。
+
+### 6.1 握手的每一步谁发起
 
 **除第一步外，握手的每一步都是 modem 发起。**
 
