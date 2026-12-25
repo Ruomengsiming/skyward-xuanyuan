@@ -336,3 +336,101 @@ ipa ipa3_setup_apps_low_lat_prod_pipe:376 Configuring low lat prod without rmnet
 （每 5 s 把最后 200 行追加到 `logs/<run>/kmsg-after-dial.txt`，最多 20 分钟），
 这样复位前那几十秒的内核日志不会再丢。
 
+## 11. 第 17 轮（2026-12-25）：GRO_HW 真正打开，并由此暴露出两处真 bug
+
+### 11.1 结案：`rx-checksumming` 这个名字是错的
+
+内核 `net/ethtool/common.c:57` 里 `NETIF_F_RXCSUM_BIT` 的字符串是 **`rx-checksum`**，
+不是 `rx-checksumming`（后者是 userspace `ethtool` 打印用的名字，内核表里没有）。
+上一轮的改动用错了名字，所以 `GSTRINGS` 查不到它，整条 GRO_HW 使能直接放弃。
+改对之后本轮实测：
+
+```
+rx-gro-hw is bit 55 and rx-checksum bit 40; asked for 0x800000, held 0x800000 of 0x800000 offered
+```
+
+`held` 终于是 `0x800000`——**GRO_HW 真正生效了**。这条路走对了。
+
+### 11.2 但打开 GRO_HW 会换掉下行的 ingress pipe（本轮最大发现）
+
+驱动 `rmnet_ipa.c:1797-1804`（legacy 路径）：
+
+```c
+ipa_wan_ep_cfg->client = IPA_CLIENT_APPS_WAN_CONS;        // 35
+ingress_eps_mask |= IPA_AP_INGRESS_EP_DEFAULT;
+if (dev->features & NETIF_F_GRO_HW) {
+    ipa_wan_ep_cfg->client = IPA_CLIENT_APPS_WAN_COAL_CONS;  // 95
+    ingress_eps_mask |= IPA_AP_INGRESS_EP_COALS;
+}
+```
+
+**它是覆盖而不是并存**：GRO_HW 一开，`APPS_WAN_CONS`（client 35 → pipe 24）的 pipe
+**根本不建**，只建 `APPS_WAN_COAL_CONS`（client 95 → pipe 23）。实测对比：
+
+| 轮次 | GRO_HW | `pm_stats` 里 Client[8] | pipe |
+|---|---|---|---|
+| grohw4 | 未生效（`held 0`） | `IPA_CLIENT_APPS_WAN_CONS` | 24 |
+| grohw5 | 生效（`held 0x800000`） | `IPA_CLIENT_APPS_WAN_COAL_CONS` | **23** |
+
+这正好解释了为什么 Android 上有 pipe 23 而我们之前从来没有——Android 的 GRO_HW 是开着的。
+
+### 11.3 由此产生的两处真 bug（本轮已修）
+
+**Bug C：内核自建的 rt 规则指向一条不存在的 pipe。**
+`ipa3_setup_dflt_wan_rt_tables()`（`rmnet_ipa.c:486-495`）把 `dst` 写死成
+`IPA_CLIENT_APPS_WAN_CONS`（35 → pipe 24）。GRO_HW 一开，那条 pipe 不存在，
+内核自己的规则就全部指向空。→ 我们必须在表头插一条自己的 catch-all，`dst` 指向
+**驱动实际建的那一条**。判据不能靠 `pipe_of`（它答的是静态映射，两个 client 都给 pipe），
+只能用 `pm_stats` 里驱动列出的那个 client 名。
+
+**Bug D：我们的 rt 规则 `hdr_hdl = 0`，等于不插 QMAP 头。**
+内核的规则带的是 `ipa_qmap_hdr` 的 handle。我们的规则填 0，就是告诉 IPA「这条规则不插头」，
+而 AP 侧 rmnet 会拿收到的前几个字节当 QMAP 头解析——**必然失败**。
+修法：用 `IPA_IOC_GET_HDR`（`_IOWR(0xcf, 19, ...)`）按名字查回 handle，
+填进规则，用完 `IPA_IOC_PUT_HDR`（`_IOW(0xcf, 20, uint32_t)`）归还引用计数。
+
+> 内核那个头是用 `ipa_add_hdr()` 加的普通条目（只是放在 DDR 表，`status=IPA_HDR_TO_DDR_PATTERN`），
+> 名字实测是 **`ipa_qmap_hdr`**（Android dmesg 里 `name:ipa_qmap_hdr len=8`）。
+> `GET_HDR` 没有"只允许动态头"的过滤，按名能查到。注意 debugfs 的 `/ipa/hdr` **不打印 handle**，
+> 且全程 `pr_err()`，`cat` 读不到东西——查 handle 只能走 `GET_HDR`。
+
+### 11.4 一处认知修正：`hw_tx` / `tx_compl` 不能证明包到了 modem
+
+这两个计数器只证明**包离开了 AP 的 ring**（descriptor 写进 GSI / IPA 回 `WRITE_DONE`），
+不代表 Q6 取走了。所以 `hw_tx=11, tx_compl=11` 与 modem 侧 `bearer-stats: tx_packets 0`
+**并不矛盾**，两者自洽于"包在 IPA 内部被丢掉"。
+
+配套的另一条：上行（TX）走 `ipa_tx_dp(IPA_CLIENT_APPS_WAN_PROD)`，管道是 `IPA_BASIC` 模式，
+**必须过 filter/routing**。PROD pipe 建立时只装一条粘性默认规则 `PASS_TO_EXCEPTION`；
+真正把上行送去 modem 的 `PASS_TO_ROUTING` 规则来自 **modem 通过 QMI 下发的 UL filter 规则**
+（`num_q6_rules`），且必须在 `ADD_MUX_CHANNEL` 或 `handle3_egress_format` 之前到达，
+否则那两处只打印 `haven't registered to IPA` / `no UL-rules` 并且**永不重试**。
+这是下一轮首要排查的假设。
+
+### 11.5 本轮交付
+
+- `crates/skyward-net/src/rmnet.rs`：`RX_CHECKSUM = "rx-checksum"`（名字修正 + 注释说明两者区别）。
+- `crates/skyward-net/src/ipa.rs`：
+  - 新增 `APPS_WAN_COAL_CONS = 95`、`PM_STATS`、`QMAP_HDR = "ipa_qmap_hdr"`。
+  - 新增 `Ipa::hdr()` / `Ipa::put_hdr()` 与 `GetHdr` 结构（含偏移断言测试）。
+  - `add_rt()` 增加 `hdr` 参数；`route_to()` / `add_catch_all()` 按 `pm_stats` 判据决定 `dst`，
+    并带上 QMAP 头；头查不到时**仍发规则但明说**（不静默放弃）。
+  - 新增测试：`the_ingress_client_is_the_one_the_driver_list_names`、
+    `a_header_is_looked_up_by_a_name_the_kernel_keeps`、`a_name_that_does_not_fit_is_refused`，
+    并把两个新 ioctl 号并入 `a_request_number_is_the_one_the_header_folds`。
+- 107 个测试通过，`cargo check` 零警告，`BUILD_EXIT=0`，`out/verify.sh` → `ALLDONE`。
+
+### 11.6 下一步（按顺序）
+
+1. **刷本轮镜像实测**：看 dmesg 是否出现 `rx-gro-hw ... held 0x800000`、
+   `the driver built the downlink's pipe for client 95 (APPS_WAN_COAL_CONS)`、
+   `with header <非零>`；再看 `wan_rx` 是否动。
+2. **若下行仍 0，转查上行**：按 §11.4 的假设，读 `ip4_flt` 的 dump（注意它 `pr_err`，
+   只能从 dmesg 看）确认 `ep_idx:2` 上有没有 `act:0` 的规则。
+   只有 `act:3`（`PASS_TO_EXCEPTION`）就说明 modem 的 UL 规则从没装上。
+3. **若需要同时建两条 ingress pipe**：legacy ioctl 做不到（§11.2 是覆盖语义），
+   得改发 v2 ingress ioctl（`RMNET_IOCTL_EXTENDED_V2` + `SET_INGRESS_DATA_FORMAT_V2`，
+   一次传 COALS、DEFAULT 两条，顺序必须先 COALS）。
+   坑：`wan_rt_table_setup` 已置位时返回 `-EPERM`（第二次必踩）；
+   DEFAULT 建在 COALS 之前会触发 mutex 双重解锁。**这条路留作备选，先试 1、2。**
+

@@ -48,6 +48,8 @@ const IPA_IOC_ADD_RT_RULE: u64 = 0xc008_cf02; // _IOWR(0xcf, 2, struct ipa_ioc_a
 const IPA_IOC_GET_RT_TBL: u64 = 0xc008_cf0d; // _IOWR(0xcf, 13, struct ipa_ioc_get_rt_tbl *)
 const IPA_IOC_PUT_RT_TBL: u64 = 0x4004_cf0e; // _IOW(0xcf, 14, uint32_t)
 const IPA_IOC_QUERY_EP_MAPPING: u64 = 0x8004_cf21; // _IOR(0xcf, 33, uint32_t)
+const IPA_IOC_GET_HDR: u64 = 0xc008_cf13; // _IOWR(0xcf, 19, struct ipa_ioc_get_hdr *)
+const IPA_IOC_PUT_HDR: u64 = 0x4004_cf14; // _IOW(0xcf, 20, uint32_t)
 
 /// The longest name a table can be given.
 const IPA_RESOURCE_NAME_MAX: usize = 32;
@@ -82,7 +84,24 @@ const IPA_PASS_TO_ROUTING: u32 = 0;
 /// that a device has to answer.
 pub const APPS_WAN_PROD: u32 = 34;
 pub const APPS_WAN_CONS: u32 = 35;
+/// The client the driver builds the downlink's ingress pipe for instead, once
+/// hardware coalescing is on for the link: `NETIF_F_GRO_HW` makes the driver
+/// override the client it was about to use (`rmnet_ipa.c:1800-1804`), and the
+/// default pipe the other one would have carried is not made at all.
+pub const APPS_WAN_COAL_CONS: u32 = 95;
 pub const Q6_WAN_PROD: u32 = 52;
+
+/// The file the driver lists its registered clients in, one a line, each with
+/// the pipe it was given. It is the only reading that says which ingress pipe
+/// the driver actually built: a lookup by client answers from a static table
+/// and gives both of the downlink's clients a pipe whether one was made or
+/// not.
+const PM_STATS: &str = "/sys/kernel/debug/ipa/pm_stats";
+
+/// The header the driver inserts on the downlink, by the name it registers it
+/// under. A routing rule names its handle, and a rule naming none asks for a
+/// packet with no header at all, which the link's own rmnet cannot read.
+const QMAP_HDR: &str = "ipa_qmap_hdr";
 
 /// The pipe the modem's downlink arrives on.
 ///
@@ -186,18 +205,117 @@ fn resolve_client(ipa: &Ipa, named: Option<u32>) -> (u32, i32) {
     }
 }
 
+/// Which of the two ingress clients the driver actually built the downlink's
+/// pipe for, as the driver's own client list names it.
+///
+/// The list is the one reading that answers this. A lookup by client answers
+/// from a static table and gives both of them a pipe whether one was made or
+/// not, so it cannot tell the two apart; the list names only the one that was
+/// registered.
+fn built_ingress() -> Option<u32> {
+    let held = std::fs::read_to_string(PM_STATS).ok()?;
+    ingress_named(&held)
+}
+
+/// The client `held`, a client list, names as the downlink's ingress one.
+///
+/// Pure, so that the reading can be tested without a driver behind it. The
+/// coalescing name is looked for first and not merely alongside: it contains
+/// the other one's opening, so a list holding both would be read as the plain
+/// client by a search that did not.
+fn ingress_named(held: &str) -> Option<u32> {
+    if held.contains("IPA_CLIENT_APPS_WAN_COAL_CONS") {
+        return Some(APPS_WAN_COAL_CONS);
+    }
+    if held.contains("IPA_CLIENT_APPS_WAN_CONS") {
+        return Some(APPS_WAN_CONS);
+    }
+    None
+}
+
+/// Put the downlink on the pipe the driver built for it, and say which client
+/// it now ends at.
+///
+/// The kernel makes `ipa_dflt_wan_rt` itself, with rules handing the downlink
+/// to `APPS_WAN_CONS` and carrying the QMAP header they were built with. That
+/// is right as long as the driver built the pipe for that client — and it
+/// stops being right once hardware coalescing is on for the link, because the
+/// driver then builds the pipe for `APPS_WAN_COAL_CONS` instead and leaves the
+/// other one unbuilt (`rmnet_ipa.c:1800-1804`). The kernel's rules keep
+/// naming the pipe that is not there, and a catch-all of this run's own put in
+/// front of them is what sends the downlink to the one that is.
+///
+/// The rule carries the QMAP header's handle, looked up by name: a rule that
+/// names no header asks for a packet with none, and the link's own rmnet reads
+/// the first bytes of what it is given as that header. A lookup that finds
+/// nothing does not stop the rule being sent — a rule on the right pipe with
+/// no header is a reading worth having, and one that says which of the two is
+/// missing — but it is said plainly, because that rule cannot carry the
+/// downlink on its own.
+fn route_to(ipa: &Ipa) -> Result<String> {
+    if let Some(dst) = rt_dst() {
+        return add_catch_all(ipa, dst);
+    }
+    match built_ingress() {
+        Some(built) if built == APPS_WAN_CONS => Ok(format!(
+            "no routing rule of this run's own: {WAN_RT_TABLE} is used as the kernel built it, its own rules handing the downlink to client {built} ({}), which is the one {PM_STATS} names, with the header those rules were built with",
+            client(built)
+        )),
+        Some(built) => add_catch_all(ipa, built).map(|line| {
+            format!(
+                "the driver built the downlink's pipe for client {built} ({}), which the kernel's own rules do not name: {line}",
+                client(built)
+            )
+        }),
+        None => Ok(format!(
+            "no routing rule of this run's own: {PM_STATS} names neither of the downlink's two clients, so the table is left as the kernel built it"
+        )),
+    }
+}
+
+/// Add the two catch-all rules that hand everything to `dst`, carrying the
+/// QMAP header the kernel inserts on the downlink.
+///
+/// The header's lookup counts a reference, so it is given back once both rules
+/// have been sent and not before: a handle released while a rule still names
+/// it is one the driver may reuse for something else.
+fn add_catch_all(ipa: &Ipa, dst: u32) -> Result<String> {
+    let found = ipa.hdr(QMAP_HDR);
+    let hdr = match &found {
+        Ok(handle) => *handle,
+        Err(e) => {
+            log(&format!(
+                "the header {QMAP_HDR} was not found ({e:#}), so the rules are sent naming no header: a rule that names none asks for a packet with none, and the link's own rmnet reads the first bytes of what it is given as that header"
+            ));
+            0
+        }
+    };
+    let mut said = Vec::new();
+    for ip in [V4, V6] {
+        match ipa.add_rt(ip, WAN_RT_TABLE, dst, hdr) {
+            Ok(handle) => said.push(format!(
+                "the {} routing rule is handle {handle}, handing everything to client {dst} ({}) with header {hdr}",
+                family(ip),
+                client(dst)
+            )),
+            Err(e) => said.push(format!("the {} routing rule was refused ({e:#})", family(ip))),
+        }
+    }
+    if let Ok(handle) = found {
+        if let Err(e) = ipa.put_hdr(handle) {
+            log(&format!("the header {handle} was not given back: {e:#}"));
+        }
+    }
+    Ok(said.join("; "))
+}
+
 /// The client a routing rule of this run's own hands the downlink to, if a run
 /// names one.
 ///
-/// None is the normal answer, and the default: the kernel builds
-/// `ipa_dflt_wan_rt` itself, and its own rules hand the downlink to
-/// `APPS_WAN_CONS` with the QMAP header those rules were built with. A
-/// catch-all of this run's own goes in front of them, so naming a client here
-/// overrides that — and a rule that names one of the modem's clients sends the
-/// downlink back to the modem rather than to the apps. This existed because a
-/// table read on Android was taken to say the downlink ends somewhere else;
-/// until that is confirmed on this phone, the kernel's own rules are the ones
-/// that stand.
+/// None is the normal answer, and the default: the client is read off the
+/// driver's own list, so that a run says which of the two it ended at rather
+/// than having one written down for it. Naming one here overrides that, which
+/// is what a run that is finding out where the downlink goes is for.
 pub fn rt_dst() -> Option<u32> {
     std::env::var("SKYWARD_IPA_RT_DST").ok().and_then(|named| named.trim().parse().ok())
 }
@@ -374,6 +492,33 @@ impl GetRtTbl {
     }
 }
 
+/// `struct ipa_ioc_get_hdr`, field for field.
+///
+/// The lookup takes the header's name and answers its handle, and it counts
+/// the reference: the caller has to give the count back with
+/// [`Ipa::put_hdr`] once it is done with the handle.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GetHdr {
+    name: [u8; IPA_RESOURCE_NAME_MAX],
+    hdl: u32,
+}
+
+impl GetHdr {
+    fn new(name: &str) -> Result<Self> {
+        ensure!(
+            name.len() < IPA_RESOURCE_NAME_MAX,
+            "{name} is too long a name for a header"
+        );
+        let mut asked = Self {
+            name: [0; IPA_RESOURCE_NAME_MAX],
+            hdl: 0,
+        };
+        asked.name[..name.len()].copy_from_slice(name.as_bytes());
+        Ok(asked)
+    }
+}
+
 /// Whether this kernel has already said that a table it made for itself
 /// cannot be released by a caller: the driver's answer is `EINVAL` whatever
 /// the message carries, so asking again on every dial would only fill the log
@@ -428,7 +573,47 @@ impl Ipa {
         Ok(Self { fd })
     }
 
-    /// The pipe the driver gives `client`, or a negative number where the
+    /// The handle of the header the driver inserts on the downlink, named by
+    /// [`QMAP_HDR`].
+    ///
+    /// A routing rule that names a header has the hardware put it in front of
+    /// every packet the rule routes; a rule naming none asks for a packet with
+    /// no header at all, and the link's own rmnet reads the first bytes of
+    /// what it is given as that header. So the rule this module installs has
+    /// to carry the same handle the kernel's own rules do, or the downlink it
+    /// routes is one nothing on this side can read.
+    ///
+    /// The lookup counts the reference, so [`Ipa::put_hdr`] gives it back.
+    pub fn hdr(&self, name: &str) -> Result<u32> {
+        let mut asked = GetHdr::new(name)?;
+        // SAFETY: the request is a struct the kernel reads and writes back in place.
+        let answered = unsafe { libc::ioctl(self.fd.as_raw_fd(), IPA_IOC_GET_HDR as _, &mut asked as *mut GetHdr) };
+        if answered < 0 {
+            let error = std::io::Error::last_os_error();
+            bail!(
+                "{name} was not found among the driver's headers: it answered {answered}, {error} ({})",
+                errno(error.raw_os_error())
+            );
+        }
+        ensure!(asked.hdl != 0, "{name} was answered with no handle at all");
+        Ok(asked.hdl)
+    }
+
+    /// Give back a header's lookup count.
+    pub fn put_hdr(&self, hdl: u32) -> Result<()> {
+        // SAFETY: the request takes the handle itself as its argument.
+        let answered = unsafe { libc::ioctl(self.fd.as_raw_fd(), IPA_IOC_PUT_HDR as _, hdl as libc::c_ulong) };
+        if answered < 0 {
+            let error = std::io::Error::last_os_error();
+            bail!(
+                "the header {hdl} was not given back: the driver answered {answered}, {error} ({})",
+                errno(error.raw_os_error())
+            );
+        }
+        Ok(())
+    }
+
+    /// The pipe the driver gave `client`, or a negative number where the
     /// driver gives it none. It is what says, on the phone itself, which of
     /// the candidate clients are there to install on at all.
     pub fn pipe_of(&self, client: u32) -> Result<i32> {
@@ -571,7 +756,12 @@ impl Ipa {
     /// whatever the table already holds: the driver refuses a rear addition to a
     /// default table, and the rule this run wants is one the table's own do not
     /// already cover.
-    pub fn add_rt(&self, ip: u32, name: &str, dst: u32) -> Result<u32> {
+    ///
+    /// `hdr` is the handle of the header the hardware puts in front of every
+    /// packet the rule routes, or 0 for a rule that inserts none. The downlink
+    /// is only readable on this side with the QMAP header in place, so a rule
+    /// that routes it carries [`QMAP_HDR`]'s handle and not zero.
+    pub fn add_rt(&self, ip: u32, name: &str, dst: u32, hdr: u32) -> Result<u32> {
         ensure!(
             name.len() < IPA_RESOURCE_NAME_MAX,
             "{name} is too long a name for a routing table"
@@ -584,7 +774,7 @@ impl Ipa {
             rules: [RtRuleAdd {
                 rule: RtRule {
                     dst,
-                    hdr_hdl: 0,
+                    hdr_hdl: hdr,
                     hdr_proc_ctx_hdl: 0,
                     attrib: Attrib { words: [0; 38] },
                     max_prio: 0,
@@ -930,19 +1120,9 @@ pub fn install(named: Option<u32>) -> Result<String> {
         .context("look up the v6 default WAN routing table")?;
     log(&format!("{WAN_RT_TABLE} for v6 is handle {v6}"));
 
-    match rt_dst() {
-        Some(dst) => {
-            for ip in [V4, V6] {
-                match ipa.add_rt(ip, WAN_RT_TABLE, dst) {
-                    Ok(handle) => log(&format!("the {} routing rule is handle {handle}, handing everything to client {dst} ({})", family(ip), client(dst))),
-                    Err(e) => log(&format!("the {} routing rule was refused ({e:#}), so the table keeps its own", family(ip))),
-                }
-            }
-        }
-        None => log(&format!(
-            "no routing rule of this run's own: {WAN_RT_TABLE} is used as the kernel built it, its own rules handing the downlink to client {APPS_WAN_CONS} ({}) with the header those rules were built with",
-            client(APPS_WAN_CONS)
-        )),
+    match route_to(&ipa) {
+        Ok(said) => log(&said),
+        Err(e) => log(&format!("no routing rule of this run's own: {e:#}")),
     }
 
     let mut reading = filter_reading();
@@ -1205,6 +1385,7 @@ fn client(value: u32) -> &'static str {
     match value {
         APPS_WAN_PROD => "APPS_WAN_PROD",
         APPS_WAN_CONS => "APPS_WAN_CONS",
+        APPS_WAN_COAL_CONS => "APPS_WAN_COAL_CONS",
         Q6_WAN_PROD => "Q6_WAN_PROD",
         _ => "an unnamed client",
     }
@@ -1301,6 +1482,50 @@ mod tests {
         assert_eq!(IPA_IOC_PUT_RT_TBL, folded);
         let folded = (2u64 << 30) | (4 << 16) | (0xcf << 8) | 33;
         assert_eq!(IPA_IOC_QUERY_EP_MAPPING, folded);
+        let folded = (3u64 << 30) | (8 << 16) | (0xcf << 8) | 19;
+        assert_eq!(IPA_IOC_GET_HDR, folded);
+        let folded = (1u64 << 30) | (4 << 16) | (0xcf << 8) | 20;
+        assert_eq!(IPA_IOC_PUT_HDR, folded);
+    }
+
+    /// The lookup names a header in the same message the release does, and the
+    /// kernel reads the name out of it: a message whose name is not the one the
+    /// driver registered is a lookup that finds nothing.
+    #[test]
+    fn a_header_is_looked_up_by_a_name_the_kernel_keeps() {
+        let asked = GetHdr::new(QMAP_HDR).expect("the name fits");
+        assert_eq!(std::mem::size_of::<GetHdr>(), 36);
+        assert_eq!(std::mem::offset_of!(GetHdr, name), 0);
+        assert_eq!(std::mem::offset_of!(GetHdr, hdl), 32);
+        assert_eq!(&asked.name[..QMAP_HDR.len()], QMAP_HDR.as_bytes());
+        assert_eq!(asked.name[QMAP_HDR.len()], 0, "the name is ended by a NUL");
+    }
+
+    /// A name that does not fit is refused here rather than being cut short by
+    /// the kernel, which would name a different header.
+    #[test]
+    fn a_name_that_does_not_fit_is_refused() {
+        let long = "a".repeat(IPA_RESOURCE_NAME_MAX);
+        assert!(GetHdr::new(&long).is_err());
+    }
+
+    /// The driver's client list names the ingress pipe it built, and the two
+    /// names it could use are told apart even though one holds the other's
+    /// opening: coalescing off names the plain client, and coalescing on names
+    /// the coalescing one.
+    #[test]
+    fn the_ingress_client_is_the_one_the_driver_list_names() {
+        let plain = "Client[8]: IPA_CLIENT_APPS_WAN_CONS State:IPA_PM_DEACTIVATED\nGroup: IPA_PM_GROUP_APPS Throughput: 700 Pipes: 24,";
+        assert_eq!(ingress_named(plain), Some(APPS_WAN_CONS));
+        let coal = "Client[8]: IPA_CLIENT_APPS_WAN_COAL_CONS State:IPA_PM_DEACTIVATED\nGroup: IPA_PM_GROUP_APPS Throughput: 700 Pipes: 23,";
+        assert_eq!(ingress_named(coal), Some(APPS_WAN_COAL_CONS));
+        let both = format!("{coal}\n{plain}");
+        assert_eq!(
+            ingress_named(&both),
+            Some(APPS_WAN_COAL_CONS),
+            "a list naming both is read as the coalescing client, which is the one hardware coalescing builds"
+        );
+        assert_eq!(ingress_named("Client[1]: ODL State:IPA_PM_DEACTIVATED"), None);
     }
 
     #[test]

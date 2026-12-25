@@ -102,6 +102,15 @@ const ETH_GSTRING_LEN: usize = 32;
 /// The feature the IPA driver reads to decide whether the channel it sets up
 /// coalesces what the modem sends, by the name the kernel gives it.
 const GRO_HW: &str = "rx-gro-hw";
+/// The feature hardware coalescing is dropped without: every packet the hardware
+/// merges has to have had its checksum verified there too, so the kernel takes a
+/// request that names only the coalescing and then leaves the link without it.
+///
+/// The name is the kernel's own, from `netdev_features_strings[]`, and not the
+/// one `ethtool` prints: the userspace tool calls this bit `rx-checksumming`,
+/// while the table the kernel answers `ETHTOOL_GSTRINGS` with calls it
+/// `rx-checksum`.
+const RX_CHECKSUM: &str = "rx-checksum";
 /// How many blocks of 32 feature bits this has room for. The kernel counts a
 /// link's features in blocks of its own and says how many it counts when the
 /// features are asked for, so this is the room that count is read into rather
@@ -439,56 +448,82 @@ struct Features {
     held: [FeatureBlockRead; FEATURE_BLOCKS_CAPACITY],
 }
 
-/// Turn `NETIF_F_GRO_HW` on for `link`, and say which bit it is and what the
-/// link held of it before.
+/// Turn `NETIF_F_GRO_HW` on for `link`, and say which bit it is and whether the
+/// link ended up carrying it.
 ///
-/// The IPA driver only gives the channel a coalescing ingress endpoint where
-/// the link carries that feature, and the link this module makes is made
-/// without it, so a call whose downlink reads nothing is what the channel
-/// looks like. A recovery carries no `ethtool` and this kernel keeps no
-/// `features` file under sysfs, so the bit is found by the name the kernel
-/// gives it and set through the ioctl `ethtool` itself sends.
+/// The IPA driver only gives the channel a coalescing ingress endpoint where the
+/// link carries that feature, and the link this module makes is made without it,
+/// so a call whose downlink reads nothing is what the channel looks like. A
+/// recovery carries no `ethtool` and this kernel keeps no `features` file under
+/// sysfs, so the bit is found by the name the kernel gives it and set through the
+/// ioctl `ethtool` itself sends.
+///
+/// The checksum is asked for with it: hardware coalescing is dropped again unless
+/// the link verifies the checksum in hardware, and the kernel does that by taking
+/// the request and leaving the link without the feature. A run that asked for the
+/// coalescing alone therefore read back as asked for and never as held.
 pub fn enable_rx_gro_hw(link: &str) -> Result<String> {
-    let bit = gro_hw_bit(link)?;
-    let (block, mask) = (bit / 32, 1u32 << (bit % 32));
+    let names = feature_names(link)?;
+    let find = |wanted: &str| {
+        names
+            .iter()
+            .position(|name| name.as_slice() == wanted.as_bytes())
+            .ok_or_else(|| anyhow::anyhow!("the kernel names no {wanted} among the {} features of {link}", names.len()))
+    };
+    let gro = find(GRO_HW)?;
+    let checksum = find(RX_CHECKSUM)?;
     let shown = features(link)?;
+    let at = |bit: usize, name: &str| -> Result<(usize, u32)> {
+        let (block, mask) = (bit / 32, 1u32 << (bit % 32));
+        ensure!(
+            block < shown.blocks as usize,
+            "{name} is bit {bit}, past the {} blocks of features {link} counts",
+            shown.blocks
+        );
+        Ok((block, mask))
+    };
+    let (gro_block, gro_mask) = at(gro, GRO_HW)?;
+    let (checksum_block, checksum_mask) = at(checksum, RX_CHECKSUM)?;
     ensure!(
-        block < shown.blocks as usize,
-        "{GRO_HW} is bit {bit}, past the {} blocks of features {link} counts",
-        shown.blocks
+        shown.held[gro_block].avail & gro_mask != 0,
+        "{link} does not offer {GRO_HW}: bit {gro} is not one it can be asked for"
     );
-    let held = shown.held[block];
     ensure!(
-        held.avail & mask != 0,
-        "{link} does not offer {GRO_HW}: bit {bit} is not one it can be asked for"
+        shown.held[checksum_block].avail & checksum_mask != 0,
+        "{link} does not offer {RX_CHECKSUM}, which {GRO_HW} is dropped without"
     );
-    if held.requested & mask != 0 {
-        return Ok(format!("{GRO_HW} is bit {bit}; it was already on"));
+    if shown.held[gro_block].active & gro_mask != 0 {
+        return Ok(format!("{GRO_HW} is bit {gro}; it was already held"));
     }
     let mut set = SFeatures {
         cmd: ETHTOOL_SFEATURES,
         size: shown.blocks,
         features: [FeatureBlockWrite::default(); FEATURE_BLOCKS_CAPACITY],
     };
-    set.features[block] = FeatureBlockWrite { available: mask, requested: mask };
+    set.features[checksum_block].available |= checksum_mask;
+    set.features[checksum_block].requested |= checksum_mask;
+    set.features[gro_block].available |= gro_mask;
+    set.features[gro_block].requested |= gro_mask;
     ethtool(link, &mut set, &format!("turn {GRO_HW} on"))?;
-    // The bit is only known by the place its name has among the names, and a
-    // kernel that numbers them differently would take this request for another
-    // feature's; what the link holds after it is what says it was that one.
-    ensure!(
-        features(link)?.held[block].requested & mask != 0,
-        "{link} took the request for {GRO_HW} and shows bit {bit} still off, so that is not the bit it names"
-    );
-    Ok(format!("{GRO_HW} is bit {bit}; it was off, and is now on"))
+    let after = features(link)?;
+    let held = after.held[gro_block];
+    // Asked for is not the same as held, and the driver's gate reads only the
+    // second, so a run is told which of the two it ended up with rather than that
+    // the request was taken.
+    Ok(format!(
+        "{GRO_HW} is bit {gro} and {RX_CHECKSUM} bit {checksum}; asked for {:#x}, held {:#x} of {:#x} offered",
+        held.requested & gro_mask,
+        held.active & gro_mask,
+        held.avail & gro_mask
+    ))
 }
 
-/// The bit number the kernel gives `rx-gro-hw` on `link`.
+/// The names `ETHTOOL_GSTRINGS` answers with, each cut at its own end.
 ///
-/// The names `ETHTOOL_GSTRINGS` answers with are in the order the bits are
-/// numbered, so the name's place among them is the bit. Asked with no length,
-/// the kernel answers how many names it has; the names themselves are read on
-/// a second ask of that length.
-fn gro_hw_bit(link: &str) -> Result<usize> {
+/// The names are in the order the bits are numbered, so a name's place among them
+/// is its bit. Asked with no length, the kernel answers how many names it has; the
+/// names themselves are read on a second ask of that length.
+fn feature_names(link: &str) -> Result<Vec<Vec<u8>>> {
     let mut names = GStrings {
         cmd: ETHTOOL_GSTRINGS,
         string_set: ETH_SS_FEATURES,
@@ -503,13 +538,14 @@ fn gro_hw_bit(link: &str) -> Result<usize> {
     );
     names.len = count as u32;
     ethtool(link, &mut names, "read the names of its features")?;
-    for (bit, name) in names.data.as_chunks::<ETH_GSTRING_LEN>().0.iter().take(count).enumerate() {
-        let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
-        if name == GRO_HW.as_bytes() {
-            return Ok(bit);
-        }
-    }
-    bail!("the kernel names no {GRO_HW} among the {count} features of {link}")
+    Ok(names
+        .data
+        .as_chunks::<ETH_GSTRING_LEN>()
+        .0
+        .iter()
+        .take(count)
+        .map(|name| name.split(|byte| *byte == 0).next().unwrap_or_default().to_vec())
+        .collect())
 }
 
 /// What the kernel shows of `link`'s features, a block at a time, and how many
