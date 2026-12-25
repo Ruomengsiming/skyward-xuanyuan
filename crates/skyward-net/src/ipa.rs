@@ -186,17 +186,21 @@ fn resolve_client(ipa: &Ipa, named: Option<u32>) -> (u32, i32) {
     }
 }
 
-/// The client whose pipe the downlink is delivered on.
+/// The client a routing rule of this run's own hands the downlink to, if a run
+/// names one.
 ///
-/// Android's working tables hand the downlink to pipe 22, not the pipe the
-/// driver's default table names, so this run says so too. A run may name one
-/// of its own, for the same reason `SKYWARD_IPA_FLT_EP` exists.
+/// None is the normal answer, and the default: the kernel builds
+/// `ipa_dflt_wan_rt` itself, and its own rules hand the downlink to
+/// `APPS_WAN_CONS` with the QMAP header those rules were built with. A
+/// catch-all of this run's own goes in front of them, so naming a client here
+/// overrides that — and a rule that names one of the modem's clients sends the
+/// downlink back to the modem rather than to the apps. This existed because a
+/// table read on Android was taken to say the downlink ends somewhere else;
+/// until that is confirmed on this phone, the kernel's own rules are the ones
+/// that stand.
 pub fn rt_dst() -> Option<u32> {
     std::env::var("SKYWARD_IPA_RT_DST").ok().and_then(|named| named.trim().parse().ok())
 }
-
-/// The client the downlink is handed to when a run names none.
-const DOWNLINK_DST: u32 = 53;
 
 /// One routing or filtering rule's attributes, all of them zero for a rule
 /// that matches everything: a mask of zero is what makes a rule a catch-all.
@@ -926,12 +930,19 @@ pub fn install(named: Option<u32>) -> Result<String> {
         .context("look up the v6 default WAN routing table")?;
     log(&format!("{WAN_RT_TABLE} for v6 is handle {v6}"));
 
-    let dst = rt_dst().unwrap_or(DOWNLINK_DST);
-    for ip in [V4, V6] {
-        match ipa.add_rt(ip, WAN_RT_TABLE, dst) {
-            Ok(handle) => log(&format!("the {} routing rule is handle {handle}, handing everything to client {dst} ({})", family(ip), client(dst))),
-            Err(e) => log(&format!("the {} routing rule was refused ({e:#}), so the table keeps its own", family(ip))),
+    match rt_dst() {
+        Some(dst) => {
+            for ip in [V4, V6] {
+                match ipa.add_rt(ip, WAN_RT_TABLE, dst) {
+                    Ok(handle) => log(&format!("the {} routing rule is handle {handle}, handing everything to client {dst} ({})", family(ip), client(dst))),
+                    Err(e) => log(&format!("the {} routing rule was refused ({e:#}), so the table keeps its own", family(ip))),
+                }
+            }
         }
+        None => log(&format!(
+            "no routing rule of this run's own: {WAN_RT_TABLE} is used as the kernel built it, its own rules handing the downlink to client {APPS_WAN_CONS} ({}) with the header those rules were built with",
+            client(APPS_WAN_CONS)
+        )),
     }
 
     let mut reading = filter_reading();

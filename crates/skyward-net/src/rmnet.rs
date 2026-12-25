@@ -82,6 +82,29 @@ const RTN_UNICAST: u8 = 1;
 /// The one flag a link is brought up with, in the kernel's own numbering.
 const IFF_UP: u32 = 0x1;
 
+/// The ioctl a link's settings are read and set through, and the requests this
+/// module sends through it: the names of the link's features, and those
+/// features as the kernel offers them, holds them and was asked for them.
+const SIOCETHTOOL: u64 = 0x8946;
+const ETHTOOL_GSTRINGS: u32 = 0x0000_001b;
+const ETHTOOL_GFEATURES: u32 = 0x0000_003b;
+const ETHTOOL_SFEATURES: u32 = 0x0000_003c;
+/// The set of names `ETHTOOL_GSTRINGS` is asked for: the link's features, one
+/// name a string, in the order the feature bits are numbered.
+const ETH_SS_FEATURES: u32 = 4;
+const ETH_GSTRING_LEN: usize = 32;
+/// The feature the IPA driver reads to decide whether the channel it sets up
+/// coalesces what the modem sends, by the name the kernel gives it.
+const GRO_HW: &str = "rx-gro-hw";
+/// How many blocks of 32 feature bits are read and written: enough for the bit
+/// the link needs and the ones the kernel counts before it.
+const FEATURE_BLOCKS: usize = 3;
+const FEATURE_BITS: usize = FEATURE_BLOCKS * 32;
+/// How many feature names are read at most. The kernel writes its table of
+/// names whole, whatever length is asked for, so this is room for any of them
+/// rather than room for the bits above.
+const FEATURE_NAMES: usize = 192;
+
 /// How long the kernel gets to answer a netlink message.
 const ANSWER: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -353,6 +376,143 @@ pub fn link_up(interface: &str, mtu: Option<u32>) -> Result<()> {
         Some(mtu) => format!("bring {interface} up with an mtu of {mtu}"),
         None => format!("bring {interface} up"),
     })
+}
+
+/// The names `ETHTOOL_GSTRINGS` answers with, as the kernel copies them back:
+/// the header, then the strings themselves, each `ETH_GSTRING_LEN` bytes and
+/// ended by a NUL.
+#[repr(C)]
+struct GStrings {
+    cmd: u32,
+    string_set: u32,
+    len: u32,
+    data: [u8; ETH_GSTRING_LEN * FEATURE_NAMES],
+}
+
+/// One block of 32 feature bits as `ETHTOOL_GFEATURES` reads it: the ones the
+/// link offers, the ones it was asked for, the ones it holds, and the ones
+/// that were never anyone's to change.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FeatureBlockRead {
+    avail: u32,
+    requested: u32,
+    active: u32,
+    never_changed: u32,
+}
+
+#[repr(C)]
+struct GFeatures {
+    cmd: u32,
+    size: u32,
+    features: [FeatureBlockRead; FEATURE_BLOCKS],
+}
+
+/// One block of 32 feature bits as `ETHTOOL_SFEATURES` writes it: the bits
+/// being written, then what they are set to.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FeatureBlockWrite {
+    available: u32,
+    requested: u32,
+}
+
+#[repr(C)]
+struct SFeatures {
+    cmd: u32,
+    size: u32,
+    features: [FeatureBlockWrite; FEATURE_BLOCKS],
+}
+
+/// Turn `NETIF_F_GRO_HW` on for `link`, and say which bit it is and what the
+/// link held of it before.
+///
+/// The IPA driver only gives the channel a coalescing ingress endpoint where
+/// the link carries that feature, and the link this module makes is made
+/// without it, so a call whose downlink reads nothing is what the channel
+/// looks like. A recovery carries no `ethtool` and this kernel keeps no
+/// `features` file under sysfs, so the bit is found by the name the kernel
+/// gives it and set through the ioctl `ethtool` itself sends.
+pub fn enable_rx_gro_hw(link: &str) -> Result<String> {
+    let bit = gro_hw_bit(link)?;
+    let (block, mask) = (bit / 32, 1u32 << (bit % 32));
+    ensure!(block < FEATURE_BLOCKS, "{GRO_HW} is bit {bit}, past the {FEATURE_BITS} bits this reads");
+    let held = features(link)?[block];
+    ensure!(
+        held.avail & mask != 0,
+        "{link} does not offer {GRO_HW}: bit {bit} is not one it can be asked for"
+    );
+    if held.requested & mask != 0 {
+        return Ok(format!("{GRO_HW} is bit {bit}; it was already on"));
+    }
+    let mut set = SFeatures {
+        cmd: ETHTOOL_SFEATURES,
+        size: FEATURE_BLOCKS as u32,
+        features: [FeatureBlockWrite::default(); FEATURE_BLOCKS],
+    };
+    set.features[block] = FeatureBlockWrite { available: mask, requested: mask };
+    ethtool(link, &mut set, &format!("turn {GRO_HW} on"))?;
+    // The bit is only known by the place its name has among the names, and a
+    // kernel that numbers them differently would take this request for another
+    // feature's; what the link holds after it is what says it was that one.
+    ensure!(
+        features(link)?[block].requested & mask != 0,
+        "{link} took the request for {GRO_HW} and shows bit {bit} still off, so that is not the bit it names"
+    );
+    Ok(format!("{GRO_HW} is bit {bit}; it was off, and is now on"))
+}
+
+/// The bit number the kernel gives `rx-gro-hw` on `link`.
+///
+/// The names `ETHTOOL_GSTRINGS` answers with are in the order the bits are
+/// numbered, so the name's place among them is the bit. Asked with no length,
+/// the kernel answers how many names it has; the names themselves are read on
+/// a second ask of that length.
+fn gro_hw_bit(link: &str) -> Result<usize> {
+    let mut names = GStrings {
+        cmd: ETHTOOL_GSTRINGS,
+        string_set: ETH_SS_FEATURES,
+        len: 0,
+        data: [0; ETH_GSTRING_LEN * FEATURE_NAMES],
+    };
+    ethtool(link, &mut names, "ask how many features it has")?;
+    let count = names.len as usize;
+    ensure!(
+        count <= FEATURE_NAMES,
+        "{link} has {count} features, more than the {FEATURE_NAMES} this reads"
+    );
+    names.len = count as u32;
+    ethtool(link, &mut names, "read the names of its features")?;
+    for (bit, name) in names.data.as_chunks::<ETH_GSTRING_LEN>().0.iter().take(count).enumerate() {
+        let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
+        if name == GRO_HW.as_bytes() {
+            return Ok(bit);
+        }
+    }
+    bail!("the kernel names no {GRO_HW} among the {count} features of {link}")
+}
+
+/// What the kernel shows of `link`'s features, a block at a time.
+fn features(link: &str) -> Result<[FeatureBlockRead; FEATURE_BLOCKS]> {
+    let mut read = GFeatures {
+        cmd: ETHTOOL_GFEATURES,
+        size: FEATURE_BLOCKS as u32,
+        features: [FeatureBlockRead { avail: 0, requested: 0, active: 0, never_changed: 0 }; FEATURE_BLOCKS],
+    };
+    ethtool(link, &mut read, "read its features")?;
+    Ok(read.features)
+}
+
+/// Send one `SIOCETHTOOL` request for `link`, naming `request` as its data.
+fn ethtool<T>(link: &str, request: &mut T, what: &str) -> Result<()> {
+    let fd = Via::Socket.open().with_context(|| format!("could not {what} {link}"))?;
+    let mut named = ifreq(link)?;
+    named.ifr_ifru.ifru_data = (request as *mut T).cast();
+    // SAFETY: the request names a link the kernel knows, its data is `request`,
+    // which outlives the call, and this is one of the ioctls taken on a socket.
+    let answered = unsafe { libc::ioctl(fd.as_raw_fd(), SIOCETHTOOL as _, &mut named as *mut libc::ifreq) };
+    ensure!(answered == 0, "could not {what} {link}: {}", std::io::Error::last_os_error());
+    Ok(())
 }
 
 /// Give `interface` the address `address`, of which `prefix` bits are the

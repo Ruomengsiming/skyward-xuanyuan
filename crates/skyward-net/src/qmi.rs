@@ -643,9 +643,15 @@ pub fn runtime(body: &[u8]) -> Option<Runtime> {
     Some(Runtime { address, gateway, mask, dns, mtu })
 }
 
-/// The four octets of an IPv4 field, in the order the wire carries them.
+/// The four octets of an IPv4 field, turned to the order `Ipv4Addr` takes.
+///
+/// The modem writes them little-endian — the order its MTU is read in — so a
+/// reader that took them as they came would name a different address than the
+/// call was given, and the address it named would be the real one with its
+/// first octet moved to the end.
 fn octets(value: &[u8]) -> Option<[u8; 4]> {
-    <[u8; 4]>::try_from(value.get(..4)?).ok()
+    let held = <[u8; 4]>::try_from(value.get(..4)?).ok()?;
+    Some([held[3], held[2], held[1], held[0]])
 }
 
 impl std::fmt::Display for Runtime {
@@ -773,11 +779,13 @@ mod tests {
     /// mask and the MTU.
     fn settings() -> Vec<u8> {
         let mut body = Vec::new();
-        body.extend_from_slice(&one(0x15, &[202, 96, 128, 86]));
-        body.extend_from_slice(&one(0x16, &[202, 96, 128, 166]));
-        body.extend_from_slice(&one(0x1e, &[10, 123, 45, 6]));
-        body.extend_from_slice(&one(0x20, &[10, 123, 45, 1]));
-        body.extend_from_slice(&one(0x21, &[255, 255, 255, 252]));
+        // The addresses are written the way the modem writes them: little-endian,
+        // so `10.123.45.6` is the four bytes 6, 45, 123, 10.
+        body.extend_from_slice(&one(0x15, &[86, 128, 96, 202]));
+        body.extend_from_slice(&one(0x16, &[166, 128, 96, 202]));
+        body.extend_from_slice(&one(0x1e, &[6, 45, 123, 10]));
+        body.extend_from_slice(&one(0x20, &[1, 45, 123, 10]));
+        body.extend_from_slice(&one(0x21, &[252, 255, 255, 255]));
         body.extend_from_slice(&one(0x29, &1500u32.to_le_bytes()));
         body
     }
@@ -810,11 +818,11 @@ mod tests {
         // none of, and the MTU it writes is only taken inside the range one
         // may hold.
         let mut body = Vec::new();
-        body.extend_from_slice(&one(0x15, &[202, 96, 128, 86]));
+        body.extend_from_slice(&one(0x15, &[86, 128, 96, 202]));
         body.extend_from_slice(&one(0x16, &[0, 0, 0, 0]));
-        body.extend_from_slice(&one(0x1e, &[10, 123, 45, 6]));
-        body.extend_from_slice(&one(0x20, &[10, 123, 45, 1]));
-        body.extend_from_slice(&one(0x21, &[255, 255, 255, 252]));
+        body.extend_from_slice(&one(0x1e, &[6, 45, 123, 10]));
+        body.extend_from_slice(&one(0x20, &[1, 45, 123, 10]));
+        body.extend_from_slice(&one(0x21, &[252, 255, 255, 255]));
         body.extend_from_slice(&one(0x29, &9001u32.to_le_bytes()));
         let held = runtime(&body).expect("the settings");
         assert_eq!(held.dns, [Ipv4Addr::new(202, 96, 128, 86)], "an all-zeroes name server is no name server");

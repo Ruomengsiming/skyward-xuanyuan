@@ -251,6 +251,13 @@ fn told(line: &str) {
     let _ = skyward_sys::kmsg(&format!("cellular: {line}"));
 }
 
+/// Say one line of the run in the kernel's log alone, for the detail a step
+/// keeps off the console: a step says one line there, and the readings that
+/// line is judged by are pulled back from the log.
+fn logged(line: &str) {
+    let _ = skyward_sys::kmsg(&format!("cellular: {line}"));
+}
+
 /// Bring the modem up and say how far it got, step by step.
 ///
 /// This is what a page's first switch turns on, and all of it is idempotent:
@@ -3616,17 +3623,13 @@ fn address(settings: &qmi::Runtime) -> Result<String> {
 /// `EINVAL` is the failure it looks like, which the answer itself refuses on.
 /// The mux registration is the one that has to succeed: without it the packets
 /// are handed to a link that is not there, and the call carries nothing.
+///
+/// Each of the three answers is said on its own line in the kernel's log, the
+/// link's coalescing feature is turned on before them, and what the driver's
+/// own counters hold of `con_clnt_bmap` is said after them. That is the whole
+/// of what a call whose downlink carries nothing is read against; nothing of
+/// it is concluded here.
 fn programme(ipa: &str) -> Result<String> {
-    let aggregation = rmnet::ipa(ipa, [rmnet::IPA_AGGREGATION, EGRESS_FORMATS, 0, 0, 0, 0])?;
-    let formats = rmnet::ipa(ipa, [rmnet::IPA_FORMATS, INGRESS_FORMATS, MAX_SIZE, MAX_DATAGRAMS, 0, 0])?;
-    let mut words = [rmnet::IPA_REGISTER, u32::from(MUX_ID), 0, 0, 0, 0];
-    let mut name = [0u8; 16];
-    ensure!(LINK.len() < name.len(), "{LINK} is too long a name for the driver to be handed");
-    name[..LINK.len()].copy_from_slice(LINK.as_bytes());
-    for (at, word) in name.chunks(4).enumerate() {
-        words[2 + at] = u32::from_ne_bytes(word.try_into().expect("four bytes"));
-    }
-    let registered = rmnet::ipa(ipa, words)?;
     // An answer read as the programming being held already rests on what the
     // kernel shows of the channel, so that is said with it: the run that reads
     // the log back has the counters the reading was made from on the same
@@ -3636,6 +3639,44 @@ fn programme(ipa: &str) -> Result<String> {
         (_, true) => String::from(" (which it held already)"),
         _ => String::new(),
     };
+    let aggregation = rmnet::ipa(ipa, [rmnet::IPA_AGGREGATION, EGRESS_FORMATS, 0, 0, 0, 0])?;
+    logged(&format!(
+        "request {} answered {:#x}{}",
+        rmnet::IPA_AGGREGATION,
+        aggregation.words[1],
+        held(&aggregation)
+    ));
+    // The driver only coalesces what the modem sends where the link carries
+    // the feature that says it can be, and this link is made without it. A
+    // link without it gets an ingress pipe with no coalescing at all, and one
+    // the driver never names to the modem, so it is turned on before the pipe
+    // is asked for, and a refusal of it does not stop the dial.
+    match rmnet::enable_rx_gro_hw(ipa) {
+        Ok(said) => logged(&format!("rx-gro-hw: {said}")),
+        Err(e) => logged(&format!(
+            "rx-gro-hw: could not be turned on ({e:#}), so the ingress pipe is set up without coalescing"
+        )),
+    }
+    let formats = rmnet::ipa(ipa, [rmnet::IPA_FORMATS, INGRESS_FORMATS, MAX_SIZE, MAX_DATAGRAMS, 0, 0])?;
+    logged(&format!("request {} answered {:#x}{}", rmnet::IPA_FORMATS, formats.words[1], held(&formats)));
+    // The clients the driver holds for the channel, as its own file writes
+    // them. That file is counters only and never names a pipe, so this is said
+    // as the driver wrote it and nothing is read out of it.
+    let bmap = rmnet::stats()
+        .as_deref()
+        .and_then(|stats| stats.lines().find(|line| line.contains("con_clnt_bmap")))
+        .map(|line| line.trim().to_string())
+        .unwrap_or_else(|| String::from("con_clnt_bmap not present"));
+    logged(&format!("ipa/stats: {bmap}"));
+    let mut words = [rmnet::IPA_REGISTER, u32::from(MUX_ID), 0, 0, 0, 0];
+    let mut name = [0u8; 16];
+    ensure!(LINK.len() < name.len(), "{LINK} is too long a name for the driver to be handed");
+    name[..LINK.len()].copy_from_slice(LINK.as_bytes());
+    for (at, word) in name.chunks(4).enumerate() {
+        words[2 + at] = u32::from_ne_bytes(word.try_into().expect("four bytes"));
+    }
+    let registered = rmnet::ipa(ipa, words)?;
+    logged(&format!("request {} answered {:#x}", rmnet::IPA_REGISTER, registered.words[1]));
     Ok(format!(
         "aggregation {:#x}{}, formats {:#x}{}, and mux {} is registered on {LINK}",
         aggregation.words[1],
