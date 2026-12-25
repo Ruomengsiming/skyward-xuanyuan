@@ -96,10 +96,11 @@ const ETH_GSTRING_LEN: usize = 32;
 /// The feature the IPA driver reads to decide whether the channel it sets up
 /// coalesces what the modem sends, by the name the kernel gives it.
 const GRO_HW: &str = "rx-gro-hw";
-/// How many blocks of 32 feature bits are read and written: enough for the bit
-/// the link needs and the ones the kernel counts before it.
-const FEATURE_BLOCKS: usize = 3;
-const FEATURE_BITS: usize = FEATURE_BLOCKS * 32;
+/// How many blocks of 32 feature bits this has room for. The kernel counts a
+/// link's features in blocks of its own and says how many it counts when the
+/// features are asked for, so this is the room that count is read into rather
+/// than the count itself, which is what the requests are given.
+const FEATURE_BLOCKS_CAPACITY: usize = 3;
 /// How many feature names are read at most. The kernel writes its table of
 /// names whole, whatever length is asked for, so this is room for any of them
 /// rather than room for the bits above.
@@ -405,7 +406,7 @@ struct FeatureBlockRead {
 struct GFeatures {
     cmd: u32,
     size: u32,
-    features: [FeatureBlockRead; FEATURE_BLOCKS],
+    features: [FeatureBlockRead; FEATURE_BLOCKS_CAPACITY],
 }
 
 /// One block of 32 feature bits as `ETHTOOL_SFEATURES` writes it: the bits
@@ -421,7 +422,15 @@ struct FeatureBlockWrite {
 struct SFeatures {
     cmd: u32,
     size: u32,
-    features: [FeatureBlockWrite; FEATURE_BLOCKS],
+    features: [FeatureBlockWrite; FEATURE_BLOCKS_CAPACITY],
+}
+
+/// What `ETHTOOL_GFEATURES` shows of a link: the blocks of 32 feature bits, and
+/// how many of them the kernel counts its features in, which is the count both
+/// requests are sized by.
+struct Features {
+    blocks: u32,
+    held: [FeatureBlockRead; FEATURE_BLOCKS_CAPACITY],
 }
 
 /// Turn `NETIF_F_GRO_HW` on for `link`, and say which bit it is and what the
@@ -436,8 +445,13 @@ struct SFeatures {
 pub fn enable_rx_gro_hw(link: &str) -> Result<String> {
     let bit = gro_hw_bit(link)?;
     let (block, mask) = (bit / 32, 1u32 << (bit % 32));
-    ensure!(block < FEATURE_BLOCKS, "{GRO_HW} is bit {bit}, past the {FEATURE_BITS} bits this reads");
-    let held = features(link)?[block];
+    let shown = features(link)?;
+    ensure!(
+        block < shown.blocks as usize,
+        "{GRO_HW} is bit {bit}, past the {} blocks of features {link} counts",
+        shown.blocks
+    );
+    let held = shown.held[block];
     ensure!(
         held.avail & mask != 0,
         "{link} does not offer {GRO_HW}: bit {bit} is not one it can be asked for"
@@ -447,8 +461,8 @@ pub fn enable_rx_gro_hw(link: &str) -> Result<String> {
     }
     let mut set = SFeatures {
         cmd: ETHTOOL_SFEATURES,
-        size: FEATURE_BLOCKS as u32,
-        features: [FeatureBlockWrite::default(); FEATURE_BLOCKS],
+        size: shown.blocks,
+        features: [FeatureBlockWrite::default(); FEATURE_BLOCKS_CAPACITY],
     };
     set.features[block] = FeatureBlockWrite { available: mask, requested: mask };
     ethtool(link, &mut set, &format!("turn {GRO_HW} on"))?;
@@ -456,7 +470,7 @@ pub fn enable_rx_gro_hw(link: &str) -> Result<String> {
     // kernel that numbers them differently would take this request for another
     // feature's; what the link holds after it is what says it was that one.
     ensure!(
-        features(link)?[block].requested & mask != 0,
+        features(link)?.held[block].requested & mask != 0,
         "{link} took the request for {GRO_HW} and shows bit {bit} still off, so that is not the bit it names"
     );
     Ok(format!("{GRO_HW} is bit {bit}; it was off, and is now on"))
@@ -492,15 +506,29 @@ fn gro_hw_bit(link: &str) -> Result<usize> {
     bail!("the kernel names no {GRO_HW} among the {count} features of {link}")
 }
 
-/// What the kernel shows of `link`'s features, a block at a time.
-fn features(link: &str) -> Result<[FeatureBlockRead; FEATURE_BLOCKS]> {
+/// What the kernel shows of `link`'s features, a block at a time, and how many
+/// blocks of them it counts.
+///
+/// The old `ethtool` path measures the `size` it is given against the block
+/// count its own `NETDEV_FEATURE_COUNT` makes, and turns away every other with
+/// `EINVAL` — but it writes that count back into `size` before it does, so the
+/// count is read from a first ask of one block whose refusal is not the answer,
+/// and the features are then read with it on a second ask.
+fn features(link: &str) -> Result<Features> {
     let mut read = GFeatures {
         cmd: ETHTOOL_GFEATURES,
-        size: FEATURE_BLOCKS as u32,
-        features: [FeatureBlockRead { avail: 0, requested: 0, active: 0, never_changed: 0 }; FEATURE_BLOCKS],
+        size: 1,
+        features: [FeatureBlockRead { avail: 0, requested: 0, active: 0, never_changed: 0 }; FEATURE_BLOCKS_CAPACITY],
     };
+    let _ = ethtool(link, &mut read, "ask how many blocks of features it has");
+    let blocks = read.size;
+    ensure!(
+        blocks as usize <= FEATURE_BLOCKS_CAPACITY,
+        "{link} counts {blocks} blocks of features, more than the {FEATURE_BLOCKS_CAPACITY} this has room for"
+    );
+    read.size = blocks;
     ethtool(link, &mut read, "read its features")?;
-    Ok(read.features)
+    Ok(Features { blocks, held: read.features })
 }
 
 /// Send one `SIOCETHTOOL` request for `link`, naming `request` as its data.
