@@ -28,6 +28,7 @@ NAME=pm
 MAXTRY=3
 SUB=1
 FLTEP=
+RTDST=
 TS=$(date +%Y%m%d-%H%M%S)
 BASE=/data/local/tmp/skyward-debug
 if [ -f "$BASE/run.conf" ]; then
@@ -38,7 +39,7 @@ mkdir -p "$DIR" || exit 9
 OUT=$DIR/run.log
 : > "$OUT"
 say() { echo "$@" >> "$OUT"; }
-say "settings read from $BASE/run.conf: NAME=$NAME MAXTRY=$MAXTRY SUB=$SUB FLTEP=${FLTEP:-<none>} QSAP=${QSAP:-0}"
+say "settings read from $BASE/run.conf: NAME=$NAME MAXTRY=$MAXTRY SUB=$SUB FLTEP=${FLTEP:-<none>} RTDST=${RTDST:-<none>} QSAP=${QSAP:-0}"
 sync
 
 # The SAR daemon the modem wants its device state from. Android runs it; a
@@ -250,9 +251,16 @@ snap() {
 
 IFACE=rmnet_skyward
 export SKYWARD_CELLULAR_HOLD_SECS=${SKYWARD_CELLULAR_HOLD_SECS:-120}
-export SKYWARD_IPA_RT_DST=${SKYWARD_IPA_RT_DST:-53}
+# A routing rule of the run's own is only added when the run names one. The
+# kernel builds ipa_dflt_wan_rt itself, with rules that hand the downlink to
+# APPS_WAN_CONS and carry the QMAP header those rules were built with; a
+# catch-all of our own placed in front of them overrides that and sends the
+# downlink back to the modem instead of to the apps.
+if [ -n "$RTDST" ]; then
+  export SKYWARD_IPA_RT_DST=$RTDST
+fi
 say "hold: SKYWARD_CELLULAR_HOLD_SECS=$SKYWARD_CELLULAR_HOLD_SECS"
-say "route: SKYWARD_IPA_RT_DST=$SKYWARD_IPA_RT_DST"
+say "route: SKYWARD_IPA_RT_DST=${SKYWARD_IPA_RT_DST:-<not named, the kernel's own rules stand>}"
 # The pipe the filter rule belongs on is the one the downlink arrives by, and on
 # this phone no client holds the number the code looks for, so every run so far
 # has fallen back to the uplink's client and been refused with "ep not
@@ -402,6 +410,20 @@ kill $WATCHPID 2>/dev/null
 # The last of the kernel log, taken before the run ends: a reset after this
 # would take the ring buffer with it and the copier would stop one pass short.
 dmesg > "$DIR/dmesg-full-at-end.txt" 2>&1
+# The reset this phone takes after a run comes a minute or two after this
+# script ends, and everything above stops sampling before that. So one copier
+# is left behind, detached, keeping the last 200 lines of the kernel log on the
+# phone: a panic in the quiet after the run is what it is there to catch. It
+# gives up after about twenty minutes, since a phone that did not reset leaves
+# it nothing more to say.
+AFTER="$DIR/kmsg-after-dial.txt"
+KEEP='i=0; while [ $i -lt 240 ]; do dmesg 2>/dev/null | tail -n 200 >> '"$AFTER"'; i=$((i+1)); sleep 5; done'
+if command -v setsid >/dev/null 2>&1; then
+  setsid sh -c "$KEEP" >/dev/null 2>&1 &
+else
+  nohup sh -c "$KEEP" >/dev/null 2>&1 &
+fi
+say "post-run kernel log copier started -> $AFTER (last 200 lines, every 5s, up to 20 min)"
 say "stopped dial=$DIALPID live=$LIVEPID watch=$WATCHPID log=${LOGPID:-none}"
 say "kernel buffer at end: $(wc -l < "$DIR/dmesg-full-at-end.txt" 2>/dev/null) lines -> dmesg-full-at-end.txt"
 say "dmesg-live lines=$(wc -l < "$LIVE" 2>/dev/null) ipa-watch lines=$(wc -l < "$WATCH" 2>/dev/null) logcat lines=$(wc -l < "$DIR/logcat-live.txt" 2>/dev/null)"
