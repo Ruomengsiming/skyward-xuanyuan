@@ -141,6 +141,12 @@ sha256sum devices/xuanyuan/magisk/magisk
 
 与 CI 一致，三项都必须通过：
 
+> **什么时候跑**：**迭代时不必跑**，收尾准备 push 时再跑（或者干脆让 CI 跑——CI 的 `check`
+> job 就是下面这三条）。迭代循环（改代码 → 构建 → 刷机 → 量测）只需要 `touch
+> crates/skyward-net/src/github.rs` + 三条构建命令；能编译就能跑。理由是 `cargo test`
+> 跑全 workspace 最慢，而它覆盖的是解析与逻辑，ioctl 与 dial 这类真机路径一条都测不到。
+> 一轮迭代因此从 8–10 分钟降到 3–4 分钟。
+
 ```bash
 cargo clippy --locked --workspace --all-targets -- -D warnings          # 电脑端代码
 cargo test --locked --workspace                                          # 电脑端测试

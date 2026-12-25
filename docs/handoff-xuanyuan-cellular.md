@@ -10,9 +10,21 @@
 
 **目标**：让小米 15 Ultra（xuanyuan / SM8750）的 Skyward recovery 里，蜂窝数据**下行**能收到包。
 
-**现状（2026-12-24 收尾时）**：上行通（包进了 IPA 硬件，`hw_tx`/`tx_compl` 有计数），**下行恒为 0**。
+**现状（2026-12-25 第 16 轮收尾时）**：上行通（包进了 IPA 硬件，`hw_tx`/`tx_compl` 有计数），**下行恒为 0**。
 根因已收敛到 modem 侧：**IPA 的整条数据通路在 recovery 里从未被建立**——
-IPA 里没有任何已连接的端点（`ep not connected`，pipe 6/12/22 全试过），modem 自己数的收发双向都是 0。
+modem 自己数的收发双向都是 0。第 16 轮又往前走了一步：过滤器现在装在**正确的端点**上、
+指向**正确的路由表**，而且 dmesg 里 **`IPAERR` 0 条**——即 AP 侧配置层面没有失败点，剩下的问题在 modem 侧。
+细节见 [RESULTS.md §10](cellular-downlink-results.md)。
+
+**第 16 轮拿到的硬数据（省得你再猜端点）**：`--dial` 时 probe 从驱动问出的 client→pipe 全表是
+`12:6 13:28 18:1 19:30 27:25 32:9 33:17 34:2 35:24 36:14 51:18 52:12 53:22 54:13 62:4 63:32`。
+对号 `msm_ipa.h`：上行 `34 APPS_WAN_PROD`=端点 2、下行消费者 `35 APPS_WAN_CONS`=端点 24、
+**下行入口 `52 Q6_WAN_PROD`=端点 12**、上行出口 `53 Q6_WAN_CONS`=端点 22。
+与 `rmnet_ipa0 reports endpoint 1 on pipes 2/24` 互印。**端点 10 不存在**（代码里曾假设它是下行的 pipe，已作废）。
+
+**同时纠正了两条会把你带偏的旧说法**：`rules in HW = 0`（代码自报"规则没进硬件"）是**我们解析器的误报**，
+驱动 dump 里规则明明在（`ep_idx:12 rule_idx:0 act:0 rt_tbl_idx:12`）；以及**不要再把下行路由给 client 53**
+——53 是 modem 的上行消费者，指向它等于把下行送回 modem，自建路由规则默认已停用。
 
 **这一轮最大的收获是砍掉了一条死路**：MHI proxy 链（`MHI_READY_IND` → `MHI_ALLOC_CHANNEL` → 建链）
 **在这台手机上根本不用**——`qcom,ipa-mhi-proxy` 在 recovery 和 Android 的 DTB 里都没有，驱动默认 false，
@@ -56,13 +68,19 @@ IPA 里没有任何已连接的端点（`ep not connected`，pipe 6/12/22 全试
 
 ## 四、怎么跑一轮（固定流程）
 
-1. **先让 Android 完整起完**，再 `device_reboot` target=recovery。
-   （`刷机 → fastboot_reboot recovery` 注册会失败，实测 3/3。）
+1. **刷完直接进 recovery 就行**：`fastboot_flash`（`slots=a` 再 `slots=b`，两槽各自给 `backupPath`）
+   → `fastboot_reboot` target=recovery，2026-12-25 实测一次成功（`confirmed:true`，约 12 s）。
+   早先"必须先完整起一次 Android"的说法**已过时**；订阅读靠 `run.conf` 里 `SUB=2` 解决。
 2. 进 recovery 后用 `question` 确认 `/data` 已解密。
 3. `modem-cycle.sh`：把 `remoteproc2` 停到 `offline`，让 dial 从零启动它。
 4. 按 `run.conf.example` 写好 `/data/local/tmp/skyward-debug/run.conf`，跑 `dial-pmstats.sh`（后台）。
-5. 等它跑完（约 2~3 分钟）。**结束后 1~2 分钟整机复位是常态**，设备落回 Android。
+5. 等它跑完（约 2~3 分钟）。**结束后约 88 s 整机复位是常态**，设备落回 Android。
+   这个复位 2026-12-25 已取证：**不是** hang_detect、**不是** modem SSR、**不是**主动 reboot，
+   而是**内核没参与关机的硬件级复位（看门狗/PMIC）**（oops 分区与 pstore 双双无记录）。
+   详见 [reboot-forensics.md](reboot-forensics.md)。
 6. 复位后设备在 Android 态，`/data` 里的日志可以直接拉回，不用重刷重跑。
+   脚本收尾会留一个**脱离脚本的后台 dmesg 抄写器**，每 5 s 把最后 200 行追加到
+   `logs/<run>/kmsg-after-dial.txt`（最多 20 分钟）——复位前那几十秒的内核日志就靠它。
 
 **判断下行唯一可信的判据是 `rmnet_skyward` 的 `rx_packets` delta。**
 
@@ -71,7 +89,8 @@ IPA 里没有任何已连接的端点（`ep not connected`，pipe 6/12/22 全试
 | 键 | 含义 |
 |---|---|
 | `SUB` | 订阅读。slot 1 卡在 `is initializing (0 tries)` 时用 `2`——实测每次都能注册 |
-| `FLTEP` | 指定过滤规则装在哪个 IPA client；空 = 让脚本自己探测（会回落到上行 client） |
+| `FLTEP` | 指定过滤规则装在哪个 IPA client。**留空即可**：probe 会打出全表并回落到 `Q6_WAN_PROD`(52) → 端点 12，那正是下行入口。填别的值都是往错端点上试 |
+| `RTDST` | 是否让本程序自建一条路由规则、把下行全交给某个 client。**留空 = 不自建**，用内核自己建的 `ipa_dflt_wan_rt`（→ `APPS_WAN_CONS` 35，带 qmap 头）。**不要填 53** |
 | `QSAP` | `1` = 先尝试起 `/vendor/bin/qsap_sensors`（实测起不来，见 RESULTS.md） |
 
 ---
@@ -84,30 +103,47 @@ IPA 里没有任何已连接的端点（`ep not connected`，pipe 6/12/22 全试
   非零结果静默吞成 0。
 - **`MHI` 不是 `/sys/bus/mhi`**（那是 WiFi 的）；它是 IPA 内部的客户端类型
   `IPA_CLIENT_MHI_PRIME_*`，跑在 GSI 上。
-- **一个已修的真 bug**：过滤规则动作码曾是 `0`（异常通道），应为 `3`（路由），
-  已修并在设备上验证读回 `act:3`（提交 `e717bc9`）。修了但下行不变——包根本没到 IPA。
+- **动作码：`0` 是对的（走路由表），`3` 是异常通道。这条曾被弄反过，别再改。**
+  2026-12-24 有一轮按"Android 上是 `act:3`"把代码改成 3 并刷机验证（那轮叫 `act3`），
+  **结论是错的，已回滚为 0**（`ipa.rs` 的 `IPA_PASS_TO_ROUTING`，有单测断言）。
+  依据：`enum ipa_flt_action` 四成员与硬件动作字段一一对应（routing 0 / SNAT 1 / DNAT 2 / 异常 3）；
+  Android 上那条 `act:3` 是不带表索引的异常规则，属于另一种设计，不适用于我们"把包送进 `ipa_dflt_wan_rt`"的做法。
 
 ---
 
 ## 六、下一步（按性价比）
 
-**方向已纠正**：MHI proxy 链排除后，问题回到**普通 WAN 通路**——modem 的包经 GSI pipe 进 IPA、
-再由 `rmnet_ipa0` 收上来。驱动源码现在在手（见 RESULTS.md §5.5），可以直接读，不用再猜。
+**第 16 轮之后的判断**：AP 侧的规则摆放已经没有可调的余地了——过滤器在端点 12（`Q6_WAN_PROD`）、
+动作 0、指向内核建的 `ipa_dflt_wan_rt`（→ `APPS_WAN_CONS` 35 + qmap 头），且全程 0 条 `IPAERR`。
+**下一步该往 modem 会不会把下行交过来这个方向查。**
 
-1. **查普通 WAN 端点是怎么被 connect 的**（首选，纯源码，不用动设备）：
-   在 `Dodge-CLO/android_kernel_oneplus_sm8750-modules` 的 `celerity-6.12` 分支读
-   `ipa_v3/ipa.c` 里的 `ipa3_wwan_ioctl` / `ipa3_setup_wan_prod_pipe` / `ipa3_setup_wan_cons_pipe`，
-   弄清「已连接端点」是在哪一步产生的、前置条件是什么。
-   已知：`soc:qcom,rmnet-ipa → rmnet_ipa3` 在 recovery 里**是绑定的**，`ipa3_wwan_ioctl` 也打出了
-   `dev(rmnet_skyward) register to IPA`——所以断点在更后面。
+1. **首选：查 `ipa_send_wan_pipe_ind_to_modem()` 到底告诉了 modem 什么**（纯源码 + 现有日志，不用动设备）。
+   读 `rmnet_ipa.c` 的 `handle3_ingress_format()` → 该函数构造的 `ingress_eps_mask` 只有三种位：
+   `IPA_AP_INGRESS_EP_DEFAULT`（不加任何 ep）、`..._EP_COALS`（要 `NETIF_F_HW` 的 GRO_HW 才置位）、
+   `..._EP_LOW_LAT`。也就是说**在 GRO_HW 关闭时，那条 QMI 指示里永远不包含 AP 侧的主下行端点**
+   （只有 low-lat 的两个）。这是"modem 不知道往哪送"这条假设目前最具体的形态，
+   而且和"上行通、下行 0、modem 自数双向皆 0"自洽。两条验证路：
+   (a) 让 GRO_HW 真开起来（`ETHTOOL_GFEATURES` 要两阶段：先用 `size=1` 发一次拿真实 block 数再重发，
+       上一轮用 `size=3` 被 `EINVAL` 挡了）；(b) 改 `ipam.ko` 在 `ipa_send_wan_pipe_ind_to_modem()` 里
+   把 `num_eps` 和每个 `ep_info` 直接打进 klog，看实际发了什么。
 2. **改 `ipam.ko`，把被静默吞掉的 QMI result 打出来**：`ipa3_check_qmi_response()`
    （SM8750 的 `ipa_qmi_service.c:516-546`）在 `rc >= 0` 且 result 非零时会静默返回 0。
    代价是重建 vendor 内核模块（本机有 `build_ko_6118*.sh` 一类现成脚本）。
 3. 兜底：`is_ssr_bootup`（来自 `ipa3_uc_loaded_check()`）在 recovery 下的真实值。
 
+**已知的非致命噪声，别追**（每轮都在，和下行无关）：
+`ipa_pc_qmp_enable:12270 mailbox channel request failed, ret=-2`、
+`ipa3_uc_send_cmd_64b_param:1089 uC cmd(17): Received status 4`、
+`ipa3_deferred_holb_work:389 Failed to enable HOLB monitoring -14`、
+`ipa3_setup_apps_low_lat_prod_pipe:376 Configuring low lat prod without rmnet config`、
+`gsi_stop_channel chan=N busy try again`。
+另外 `ep not connected ep_idx=12` 也**不是错误**：它是 `IPADBG`，含义是 `ipa3_ctx->ep[12].valid == 0`，
+而 modem 侧拥有的端点（`Q6_*`）在 AP 驱动的 bookkeeping 里本来就不会 valid。
+
 **已经不用再做的**（都试过或已排除）：读 MPM 节点（与 Android 完全一致）、追 MHI proxy 链
 （本机不用）、抬高 IPA 日志级别（没有开关）、在 Skyward 里实现 QMI server
-（server 属于 `ipam` 驱动，再注册会冲突）、调过滤规则动作码（0 是对的，3 是异常通道）。
+（server 属于 `ipam` 驱动，再注册会冲突）、调过滤规则动作码（0 是对的，3 是异常通道）、
+猜"下行的 pipe 是 10"（不存在）、用 `rules in HW` 计数判断规则有没有进硬件（我们自己解析器的误报）。
 
 ---
 
@@ -146,6 +182,10 @@ IPA 里没有任何已连接的端点（`ep not connected`，pipe 6/12/22 全试
 | `rm -rf` 会被当成危险删除（R20） | 改用 `rm -r` |
 | WSL 里 PowerShell 会提前展开变量 | 含 `$`/`\|`/`;` 的命令落成 `.sh` 再 `bash` |
 | 小米 15 Ultra 开「手机分身」会默认关掉 USB 调试 | 现象是 adb 里**完全看不到**该序列号；用 `Get-PnpDevice` 看 VID 区分「没插」与「插了但没 adb」 |
+| 同步读 `/sys/kernel/debug/ipa/active_clients` 会把 adbd 卡死 | 内核态阻塞，`timeout` 杀不掉，`shell_run` 会整条超时。要读只能 `shell_bg_start` 放后台 + 超时 |
+| Android 域读不到 IPA debugfs | `/sys/kernel/debug` 在 Android 上没挂，`/sys/kernel/debug/ipa` 直接"不存在"；同一个内核在 recovery 里是有的。想拿 Android 的表当参照得先在 Android 上 `mount -t debugfs` |
+| `confirmToken` 的 TTL ≤ 60 s | 攒着多个 dry-run 再一起确认会全过期（报 `NOT_AUTHORIZED 确认令牌已过期`）；拿到就立刻用 |
+| 用户把手机拔走会表现成"设备消失" | `adb` 和 `fastboot` 都空、`Get-PnpDevice` 里也没有 Android/Qualcomm 设备。先问人，不要当故障排查 |
 
 ---
 

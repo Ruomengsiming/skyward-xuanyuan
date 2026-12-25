@@ -1,6 +1,6 @@
 # 开发状态
 
-最后更新：2026-12-22 · 对应版本 `v0.6.3` · 目标机型 小米 15 Ultra（`xuanyuan`）
+最后更新：2026-12-25 · 对应版本 `v0.6.3` · 目标机型 小米 15 Ultra（`xuanyuan`）
 
 这份文档记录**当前进度、已知问题、下一步**，供换机器继续开发时快速接上。
 可复用的硬知识（踩过的坑、机制、红线）在
@@ -44,9 +44,9 @@
 | 拿到公网 IP、默认路由、DNS | ✅ |
 | rmnet 链路 + 地址 + 路由 | ✅ |
 | **上行（发得出去）** | ✅ `hw_tx`/`tx_compl` 随流量增长 |
-| **下行（收得回来）** | ❓ 未证实：原判据 `wan_rx` / `drop_packet_cnt` 已证伪，须按 `rmnet_skyward` 的 `rx_packets` 重测 |
+| **下行（收得回来）** | ❌ 未通（2026-12-25 实测）：判据已定为 `rmnet_skyward` 的 `rx_packets` delta，仍恒为 0。AP 侧规则摆放已确认无误，见 P1 的 2026-12-25 更新 |
 | **USB 输入电流** | ⚠️ 投票写入与回读正常，但端口实际只供给约三分之一 |
-| 整机复位 | ✅ 已消除（`remoteproc recovery=enabled` + 禁止重载 IPA + 不卸载 WLAN 驱动） |
+| 整机复位 | ⚠️ 原来那类复位（`remoteproc recovery=enabled` + 禁止重载 IPA + 不卸载 WLAN 驱动）已消除；但**每轮 `--dial` 结束约 88 s 仍会整机复位**，2026-12-25 取证为「内核没参与关机的硬件级复位（看门狗/PMIC）」，见 [reboot-forensics.md](reboot-forensics.md) |
 
 ---
 
@@ -59,6 +59,18 @@
 > pipe 6（后者与 Android 一致）**两次都是 0**；`IPA_IOC_ADD_RT_RULE` 已实现并让
 > `ipa_dflt_wan_rt` 指向 `ep:22`（与 Android 硬件表一致），**下行仍为 0**；而
 > `ipa/stats` 不列任何 CONS pipe → 方向转向「modem 没把下行送进 IPA」。
+
+> **2026-12-25 更新（第 16 轮，最新）**：取证与结论见
+> [cellular-downlink-results.md §10](cellular-downlink-results.md)。
+> 本轮从驱动问出了完整的 client→pipe 表（`52 Q6_WAN_PROD`=端点 12 是下行入口、
+> `35 APPS_WAN_CONS`=24、`34 APPS_WAN_PROD`=2、`53 Q6_WAN_CONS`=22），据此纠正了两条旧说法：
+> **① 端点 10 不存在**——下面提到的「`ep:2` 与 `ep:10` 上各 14 条」是 Android 侧的编号，
+> 不能照搬到 recovery；代码里"找持有端点 10 的 client"的探测已作废。
+> **② `rules in HW = ` 这个数不能当判据**——本轮它报 0，而驱动 dump 里规则明明在
+> （`ep_idx:12 rule_idx:0 act:0 rt_tbl_idx:12`），是我们自己解析器的误报。
+> 现在的状态：过滤器在端点 12、动作 0、指向内核建的 `ipa_dflt_wan_rt`（→ 35 + qmap 头），
+> 全程 0 条 `IPAERR`，**下行仍 0，modem 自数收发双向都是 0** → 问题在 modem 侧。
+> 另外本轮把"把下行路由给 client 53"的自建规则停用了（53 是 modem 的上行消费者，会形成回环）。
 
 **已排除**：固件缺失、握手失败、报文解析错误、过滤/路由表未建立、接口名不对。
 
@@ -102,10 +114,12 @@
 
 **下一步（按优先级）**：
 
-1. 按上面的判据重测下行：`rmnet_skyward` 的 `rx_packets`，v4 与 v6 各一次。先确认
-   到底坏没坏。
-2. 真机跑 `cellular --dial` 后 `dmesg | grep "rules in HW = "`：这个数区分「规则没真进
-   硬件」与「规则进了但 modem 不送包」，要不要碰 mask/prio、换管道、动 NAT 全看它。
+1. ~~按上面的判据重测下行~~ **已结案（2026-12-25）**：`rmnet_skyward` 的 `rx_packets` delta
+   连续多轮恒为 0，下行确实没通；判据就定死用它。
+2. ~~`dmesg | grep "rules in HW = "`~~ **这条判据已作废（2026-12-25）**：它报 0 时驱动 dump 里
+   规则明明在，是解析器误报。要确认规则在不在，直接看驱动打印的过滤表 dump
+   （`ep_idx:<n> rule_idx:<i> act:<a> rt_tbl_idx:<t>`）。替代方向见
+   [handoff-xuanyuan-cellular.md §六](handoff-xuanyuan-cellular.md)。
    （`PUT_RT_TBL` 的载荷已修：不再只发一个裸 handle，而是发与查询同构的 40 字节消息；
    该内核若仍回 `EINVAL`，只记一次日志、不再重试，每次 dial 泄漏 +2 不影响功能。）
 3. 与 Android 侧对照逐条 diff（用 `ip4_flt_hw`，不是 `ip4_flt`）：规则条数、

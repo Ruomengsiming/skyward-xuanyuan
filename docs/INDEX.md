@@ -23,6 +23,7 @@
 | 换机器接续、想知道上一轮做到哪与下一步做什么 | [handoff.md](handoff.md) |
 | 接着攻蜂窝下行（当前主交接） | [handoff-xuanyuan-cellular.md](handoff-xuanyuan-cellular.md) |
 | 蜂窝下行的结论与证据汇总 | [cellular-downlink-results.md](cellular-downlink-results.md) |
+| 想知道每轮 dial 后为什么整机复位 | [reboot-forensics.md](reboot-forensics.md) |
 | 真机调试时不想因为复位丢掉日志 | [debug-logging.md](debug-logging.md) |
 
 ## 文档一览
@@ -37,7 +38,8 @@
 | [privacy.md](privacy.md) | 发布前审计：被移除的内容、保留的内容及理由、审计方法与可复现命令 | 关心仓库卫生的人 |
 | [handoff.md](handoff.md) | 交接：环境与入口、已合入的改动、蜂窝与充电已确认的事实（含**被证伪的判据**）、SIM 与双卡现状、踩过的坑、下一步优先级 | 换机器继续开发的人 |
 | [handoff-xuanyuan-cellular.md](handoff-xuanyuan-cellular.md) | **蜂窝下行主交接**（2026-12-24 重写）：目标与现状、环境、硬约束、固定流程、已知结论、下一步、踩过的坑、日志落盘 | 接着攻下行的人 |
-| [cellular-downlink-results.md](cellular-downlink-results.md) | **蜂窝下行的唯一结论汇总**（2026-12-24 合并七份增量文档）：可依赖事实、已排除假设及证据、Android 参照值、因果链、作战顺序、红线 | 要查「这件事是不是已经试过」的人 |
+| [cellular-downlink-results.md](cellular-downlink-results.md) | **蜂窝下行的唯一结论汇总**（2026-12-24 合并七份增量文档，2026-12-25 增补 §10）：可依赖事实、已排除假设及证据、Android 参照值、因果链、作战顺序、红线；§10 是第 16 轮的 client→pipe 全表与三条被推翻的旧结论 | 要查「这件事是不是已经试过」的人 |
+| [reboot-forensics.md](reboot-forensics.md) | **每轮 `--dial` 后约 88 s 整机复位的取证**（2026-12-25）：mtdoops/oops 分区与 pstore 双双无记录 → 内核没参与关机的硬件级复位；已排除 hang_detect、modem SSR、主动 reboot；含 oops 分区的只读采集方法 | 又被复位打断、想查清原因的人 |
 | [handoff-20261223-p1.md](handoff-20261223-p1.md) | P1 下行专项的**历史**记录（2026-12-23）。其中若干结论已被 2026-12-24 的取证推翻，开头有横幅说明；只作背景与操作坑清单 | 想知道来龙去脉的人 |
 | [debug-logging.md](debug-logging.md) | 真机调试的日志落盘方法：为什么落 `/data`、为什么必须 `sync`、开跑前与结束前的完整快照、系统日志的探测式采集、容量管理，以及在 xuanyuan 蜂窝调试里抓到崩溃那一刻的实证 | 要在真机上跑长任务的人 |
 

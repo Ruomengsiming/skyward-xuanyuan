@@ -253,3 +253,86 @@ Skyward 能做的是**通过 `/dev/ipa` ioctl 触发驱动**，而不是接管�
 **已知最硬的一条现场记录**：`act3-dmesg-live.txt` 抓到了 modem 的崩溃原因
 `rtsar_framework.c:3546:Smart Transmit License Check Failure Code (1, 1, 1)`——
 前十一轮全部错过，因为日志没有持续落盘。方法见仓库 `docs/debug-logging.md`。
+
+---
+
+## 10. 第 16 轮（2026-12-25）：过滤器端点纠正 + 地址字节序修复确认
+
+镜像 `out/skyward-xuanyuan-flt-20261225.img`，sha256 `ecc3abf4aa2029ba254073ef857229203989c86e9a1115170d021a76f2b032ec`。
+`run.conf`：`NAME=probe2 MAXTRY=3 SUB=2 FLTEP= QSAP=0`（`FLTEP` 留空，让 probe 自己找）。
+
+### 10.1 小端修复确认（实测，结案）
+
+QMI `WDS GetRuntimeSettings` 的 IPv4 字段按小端读之后，地址与 DNS 都落在运营商真实值上：
+
+| 轮次 | `0x1e` 原始字节 | 小端读出 | DNS |
+|---|---|---|---|
+| `le` | `90 53 43 0a` | `10.67.83.144` | `202.102.213.68` `61.132.163.68`（江苏电信） |
+| `probe2` | — | `10.16.32.126` | 同上 |
+
+掩码 `/32`、网关同址、MTU 1500，都合理。**这条不再是问题**，不要再回到"地址解析"上找原因。
+
+### 10.2 client→pipe 全表（实测，本轮 probe 打出）
+
+```
+[19113.331173] skyward: cellular: ipa-flt: clients that hold a pipe (client:pipe):
+12:6 13:28 18:1 19:30 27:25 32:9 33:17 34:2 35:24 36:14 51:18 52:12 53:22 54:13 62:4 63:32
+```
+
+按 `msm_ipa.h` 的 `enum ipa_client_type` 对号，蜂窝这条路的端点归属就确定了：
+
+| client | 名字 | IPA 端点 | 角色 |
+|---|---|---|---|
+| 34 | `APPS_WAN_PROD` | 2 | 上行生产者（AP → IPA） |
+| 35 | `APPS_WAN_CONS` | 24 | 下行消费者（IPA → AP） |
+| 52 | `Q6_WAN_PROD` | 12 | **下行入口**（modem → IPA） |
+| 53 | `Q6_WAN_CONS` | 22 | 上行出口（IPA → modem） |
+
+与 `rmnet_ipa0 reports endpoint 1 on pipes 2/24`（prod 2 / cons 24）互相印证。
+
+### 10.3 三条被推翻的结论（不要再走）
+
+1. **`DOWNLINK_PIPE = 10` 不存在。** 没有任何 client 持有端点 10；本轮 probe 直接证明了这一点。
+   代码里那段"找持有端点 10 的 client"的探测因此永远落空，只能走回退分支。
+   → 正确做法是直接用 `Q6_WAN_PROD`(52)，不必再猜。
+2. **"规则没进硬件"是我们自己的误报。** 本轮 `ipa-flt` 报 `rules in HW = 0 … 没涨`，
+   但同一份 dmesg 里驱动打印的过滤表 dump 明确有这一条：
+   ```
+   ep_idx:12 rule_idx:0 act:0 rt_tbl_idx:12
+   attrib_mask:00000000 retain_hdr:0 eq:0
+   hashable:0 rule_id:1 max_prio:0 prio:1
+   ```
+   规则确实进了端点 12 的表、动作 0（走路由表）、指向 `ipa_dflt_wan_rt`。
+   → `ipa.rs` 里那个"计数没涨 = 没进硬件"的判据**不可用**，别拿它下结论。
+3. **把下行交给 client 53 的自建路由规则是错的。** 53 是 `Q6_WAN_CONS`，即 modem 的上行消费者；
+   一条 `at_rear=0` 的 catch-all 指向它，会盖掉内核自己那条（指向 35、带 qmap 头），把下行送回 modem。
+   → 默认已停用（`SKYWARD_IPA_RT_DST` 不设即不自建规则），让内核建的 `ipa_dflt_wan_rt` 原样生效。
+
+### 10.4 本轮仍未解决的（下行依然 0）
+
+`4 packets transmitted, 0 received`、`rx_packets delta = 0`。本轮 dmesg 里 **`IPAERR` 0 条**，
+所以不是某一步配置失败。已知非致命的 init 噪声（每轮都有，别追）：
+
+```
+ipa ipa_pc_qmp_enable:12270 mailbox channel request failed, ret=-2
+ipa ipa3_uc_send_cmd_64b_param:1089 uC cmd(17): Received status 4, Expected status 0
+ipa ipa3_deferred_holb_work:389 Failed to enable HOLB monitoring -14
+ipa ipa3_setup_apps_low_lat_prod_pipe:376 Configuring low lat prod without rmnet config
+```
+
+现在的状态是：过滤器在正确的端点（12）上、指向正确的路由表（`ipa_dflt_wan_rt` → 35 + qmap 头）、
+上行通、下行 0、modem 自数收发双向都是 0。这与 §1 的判断一致——**问题在 modem 侧，不在规则侧**。
+
+### 10.5 复位取证（本轮顺带查清）
+
+`dial` 结束后约 88 s 的整机复位**不是** hang_detect、**不是** modem SSR、**不是**主动 reboot：
+那次复位在 oops 分区（mtdoops，`dump_oops=1` + `printk.always_kmsg_dump=1`）**一条记录都没留**，
+下一个空槽整片 `0xFF`，pstore 也空；而同一台机器上 Android 的干净 reboot 和 recovery 的
+`reboot,shell` **都留了** `reason = 5`。→ **内核没参与关机的硬件级复位（看门狗/PMIC）**。
+`vendor.minidump.crash_reason=kpanic` 指向"panic 落盘没完成被看门狗收走"，**这条是推断**。
+完整取证：`docs/reboot-forensics.md`（原始 dump 不在仓库，采集方法见那份文件 §5）。
+
+配套改动：`dial-pmstats.sh` 收尾时不再只剩一份快照，会留一个**脱离脚本的后台 dmesg 抄写器**
+（每 5 s 把最后 200 行追加到 `logs/<run>/kmsg-after-dial.txt`，最多 20 分钟），
+这样复位前那几十秒的内核日志不会再丢。
+
