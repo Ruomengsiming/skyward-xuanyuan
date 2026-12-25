@@ -3639,13 +3639,6 @@ fn programme(ipa: &str) -> Result<String> {
         (_, true) => String::from(" (which it held already)"),
         _ => String::new(),
     };
-    let aggregation = rmnet::ipa(ipa, [rmnet::IPA_AGGREGATION, EGRESS_FORMATS, 0, 0, 0, 0])?;
-    logged(&format!(
-        "request {} answered {:#x}{}",
-        rmnet::IPA_AGGREGATION,
-        aggregation.words[1],
-        held(&aggregation)
-    ));
     // The driver only coalesces what the modem sends where the link carries
     // the feature that says it can be, and this link is made without it. A
     // link without it gets an ingress pipe with no coalescing at all, and one
@@ -3675,16 +3668,62 @@ fn programme(ipa: &str) -> Result<String> {
     for (at, word) in name.chunks(4).enumerate() {
         words[2 + at] = u32::from_ne_bytes(word.try_into().expect("four bytes"));
     }
+    // The modem's uplink filter rules arrive over QMI shortly after the call is
+    // up, and they are given a moment to arrive before the request that
+    // installs them: the driver installs them only at the moment a pipe is asked
+    // for and never asks again, so a request sent before they are there is one
+    // the uplink is lost for. The wait is bounded and the run goes on either
+    // way, so a modem that never sends them costs the wait and no more.
+    let mark = rmnet::log_mark();
+    settle_for_uplink_rules();
     let registered = rmnet::ipa(ipa, words)?;
     logged(&format!("request {} answered {:#x}", rmnet::IPA_REGISTER, registered.words[1]));
-    Ok(format!(
-        "aggregation {:#x}{}, formats {:#x}{}, and mux {} is registered on {LINK}",
+    // The register request is where the driver says whether it holds them: it
+    // prints one line there where they have arrived and nothing of the sort
+    // where they have not, so that line is what the request after it is read
+    // against.
+    let held_rules = rmnet::log_says_since(mark, rmnet::UPLINK_RULES_SAID);
+    logged(&format!(
+        "uplink rules: the driver {} the modem's filter rules when the link was registered, so the request that installs them is {}",
+        if held_rules { "held" } else { "did not hold" },
+        if held_rules { "sent with them in hand" } else { "sent anyway, and the uplink is not expected to carry" }
+    ));
+    // The egress format is the last of the four because it is the only request
+    // that puts those rules into the hardware.
+    let aggregation = rmnet::ipa(ipa, [rmnet::IPA_AGGREGATION, EGRESS_FORMATS, 0, 0, 0, 0])?;
+    logged(&format!(
+        "request {} answered {:#x}{}",
+        rmnet::IPA_AGGREGATION,
         aggregation.words[1],
-        held(&aggregation),
+        held(&aggregation)
+    ));
+    Ok(format!(
+        "formats {:#x}{}, mux {} is registered on {LINK}, and aggregation {:#x}{}",
         formats.words[1],
         held(&formats),
-        registered.words[1]
+        registered.words[1],
+        aggregation.words[1],
+        held(&aggregation)
     ))
+}
+
+/// How long the modem's uplink filter rules are given to arrive, in
+/// milliseconds, before the request that installs them is sent.
+///
+/// The rules are the modem's own: they come over QMI once the call is up, and
+/// nothing on this side can make them come sooner. The register request is sent
+/// first and prints a line where they were already held, so the wait after it
+/// is only a margin on top of an answer that has already been given.
+const UPLINK_RULES_SETTLE_MS: u64 = 500;
+
+/// Give the modem's uplink filter rules a moment, having registered the link.
+///
+/// The register request is what the margin is measured against: it is the
+/// request that prints whether the driver held the rules at that instant, and
+/// the egress request that installs them is sent after it. A modem that never
+/// sends them costs this margin and no more — the dial goes on either way.
+fn settle_for_uplink_rules() {
+    std::thread::sleep(std::time::Duration::from_millis(UPLINK_RULES_SETTLE_MS));
 }
 
 /// Write the two catch-all rules the downlink needs into the IPA's own filter

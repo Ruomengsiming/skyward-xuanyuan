@@ -1009,6 +1009,62 @@ fn errno(errno: i32) -> &'static str {
     }
 }
 
+/// How much the kernel log holds now, so that what is written after this point
+/// can be told apart from everything the kernel said before it.
+///
+/// The log is the one place the driver says whether it has the modem's uplink
+/// filter rules, and a run that reads it whole would be answered by a line the
+/// run before had written. The mark is what makes the reading this run's own.
+pub fn log_mark() -> usize {
+    // SYSLOG_ACTION_SIZE_BUFFER is 10, and it answers the length of the whole
+    // buffer without reading it.
+    // SAFETY: the call names no buffer and only measures one.
+    let len = unsafe { libc::klogctl(10, std::ptr::null_mut(), 0) };
+    usize::try_from(len).unwrap_or(0)
+}
+
+/// Whether the kernel log has written `needle` since `mark`.
+///
+/// The log is read and not consumed, so a caller that asks twice gets the same
+/// answer and nothing is taken away from anything else reading it afterwards.
+/// Only what was written after the mark is looked at: a line from before it is
+/// one the question is not about.
+pub fn log_says_since(mark: usize, needle: &str) -> bool {
+    let held = read_log();
+    let fresh = held.get(mark.min(held.len())..).unwrap_or_default();
+    String::from_utf8_lossy(fresh).contains(needle)
+}
+
+/// The whole kernel log, as the kernel writes it.
+///
+/// The length is measured first and read into a fresh allocation of that
+/// length, so the buffer is big enough for what the kernel said when it was
+/// asked. A log that grew in between is read short by the difference and that
+/// is no loss here: the lines this is read for are written before the reading
+/// and not during it.
+fn read_log() -> Vec<u8> {
+    // SAFETY: the first call names no buffer and only measures one.
+    let len = unsafe { libc::klogctl(10, std::ptr::null_mut(), 0) };
+    if len <= 0 {
+        return Vec::new();
+    }
+    let mut held = vec![0u8; len as usize];
+    // SAFETY: the buffer holds `len` bytes, which is what it was measured to be.
+    let read = unsafe { libc::klogctl(3, held.as_mut_ptr() as *mut libc::c_char, len) };
+    if read <= 0 {
+        return Vec::new();
+    }
+    held.truncate(read as usize);
+    held
+}
+
+/// The words the driver prints when a link is registered and the modem's uplink
+/// filter rules are already there, and never prints where they are not.
+///
+/// It is `IPAWANERR_RL`, which the kernel prints without any debug switch being
+/// turned on, so it is there to be read on a phone as it ships.
+pub const UPLINK_RULES_SAID: &str = "register to IPA";
+
 /// Say one line in the kernel log, where it outlives the run that said it.
 /// The log is the only reader of this: a line that cannot be written is
 /// dropped, since what it says of a refusal is not the refusal itself.
