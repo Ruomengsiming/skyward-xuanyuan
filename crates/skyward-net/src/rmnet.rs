@@ -87,8 +87,14 @@ const IFF_UP: u32 = 0x1;
 /// features as the kernel offers them, holds them and was asked for them.
 const SIOCETHTOOL: u64 = 0x8946;
 const ETHTOOL_GSTRINGS: u32 = 0x0000_001b;
-const ETHTOOL_GFEATURES: u32 = 0x0000_003b;
-const ETHTOOL_SFEATURES: u32 = 0x0000_003c;
+/// The two feature requests sit next to each other in the kernel's numbering, and
+/// here they were written one place apart from it, so every read of the features
+/// went out as the write and was measured as one: the kernel wants a write's size
+/// field to be exactly the block count it counts, found it short, and answered
+/// EINVAL. The names were asked for with the right number all along, which is why
+/// the feature could be found and still never read.
+const ETHTOOL_GFEATURES: u32 = 0x0000_003a;
+const ETHTOOL_SFEATURES: u32 = 0x0000_003b;
 /// The set of names `ETHTOOL_GSTRINGS` is asked for: the link's features, one
 /// name a string, in the order the feature bits are numbered.
 const ETH_SS_FEATURES: u32 = 4;
@@ -539,7 +545,9 @@ fn ethtool<T>(link: &str, request: &mut T, what: &str) -> Result<()> {
     // SAFETY: the request names a link the kernel knows, its data is `request`,
     // which outlives the call, and this is one of the ioctls taken on a socket.
     let answered = unsafe { libc::ioctl(fd.as_raw_fd(), SIOCETHTOOL as _, &mut named as *mut libc::ifreq) };
-    ensure!(answered == 0, "could not {what} {link}: {}", std::io::Error::last_os_error());
+    // A write of the features answers with the bits it could not honour rather
+    // than with zero, so a non-negative answer is one the kernel took.
+    ensure!(answered >= 0, "could not {what} {link}: {}", std::io::Error::last_os_error());
     Ok(())
 }
 
