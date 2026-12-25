@@ -1,4 +1,7 @@
 target/
+# A second target dir the phone builds use, so WSL and Windows do not fight over
+# the same cache. Named `target-*`, which the plain `target/` rule does not catch.
+target-skyward-sync/
 .idea/
 .vscode/
 .DS_Store
