@@ -23,9 +23,10 @@ MAXTRY=3
 SUB=2
 
 # Name the IPA client the filter rule is installed on, skipping the lookup.
-# Empty means the script looks for the client holding its idea of the downlink
-# pipe and falls back to the uplink client when nothing holds it. On this phone
-# that fallback is what happens, and the driver answers "ep not connected".
+# Empty is what a run wants: the lookup prints every client that holds a pipe,
+# then falls back to Q6_WAN_PROD (52), whose endpoint 12 is where the downlink
+# enters the IPA. The pipe it used to look for — 10 — belongs to no client on
+# this phone at all. Name a client only to try another endpoint on purpose.
 FLTEP=
 
 # 1 = try to start /vendor/bin/qsap_sensors before the dial, 0 = do not.
@@ -33,3 +34,12 @@ FLTEP=
 # service", because a recovery runs no sensor HAL, so this is only useful when
 # that is being investigated.
 QSAP=0
+
+# Name a client to add a routing rule of this program's own for, handing the
+# whole downlink to it. Empty is what a run wants: the kernel builds
+# ipa_dflt_wan_rt itself, and its rules hand the downlink to APPS_WAN_CONS with
+# the QMAP header those rules were built with. A catch-all of our own goes in
+# front of them, and 53 — which this was pinned to for a while — is Q6_WAN_CONS,
+# the modem's own consumer, so a rule pointing there sends the downlink back to
+# the modem instead of to the apps.
+RTDST=
