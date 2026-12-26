@@ -40,6 +40,16 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 
 分区镜像按内容识别：boot、init_boot、vendor_boot、recovery、dtbo、vbmeta 和整个 super 的镜像各自刷入对应的分区；包含 erofs、ext4 或 f2fs 文件系统的镜像可以刷入当前槽位在 super 中的任何一个逻辑分区，刷入前这个逻辑分区会调整为镜像的大小，和 fastbootd 的做法相同。内容无法识别的镜像按文件名刷入同名的分区，例如 `modem.img` 刷入 modem，这个分区必须在两个槽位各有一份，或者是 super 中的逻辑分区。文件名取第一个点之前的部分，并去掉槽位后缀，所以 `system_a.sparse.img` 对应 system。adb sideload 发送的镜像没有文件名：内容无法确定分区的时候，选择分区的页面会列出所有可以刷入的分区，由你选择之后再刷入。选择分区的页面显示每个分区的容量，容纳不下镜像的分区不能选择。sparse 格式的镜像在刷入时展开。系统更新尚未合并的时候，暂不刷入 super 和其中的逻辑分区。
 
+### 移动数据
+
+![第二张卡上的数据呼叫](docs/screenshots/cellular-connected.png)
+
+recovery 自己拉起调制解调器、注册网络并拨通数据呼叫，不需要系统。两张卡分别
+显示各自的状态、PIN 尝试次数、运营商与信号，可以选择由哪张卡承载呼叫；要求 PIN
+的卡会打开掩码键盘页。呼叫建立后，状态栏在 WLAN 标记旁显示信号格与数据速率；
+检查更新等需要连服务器的页面会把它当作 WLAN 一样使用。下行、上行与所需的固件
+处理写在 [docs/cellular-conclusion.md](docs/cellular-conclusion.md)。
+
 ### 在线更新
 
 ![系统和 Skyward 都能在线更新](slides/zh-CN/out/05-updates.png)

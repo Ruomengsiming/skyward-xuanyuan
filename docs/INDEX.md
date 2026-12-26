@@ -23,6 +23,7 @@
 | 换机器接续、想知道上一轮做到哪与下一步做什么 | [handoff.md](handoff.md) |
 | 接着攻蜂窝下行（当前主交接） | [handoff-20261225-cellular.md](handoff-20261225-cellular.md) |
 | 蜂窝下行的结论与证据汇总 | [cellular-downlink-results.md](cellular-downlink-results.md) |
+| 蜂窝数据已打通：四处改动、双卡与 PIN 界面、上机验证 | [cellular-conclusion.md](cellular-conclusion.md) |
 | 想知道每轮 dial 后为什么整机复位 | [reboot-forensics.md](reboot-forensics.md) |
 | 真机调试时不想因为复位丢掉日志 | [debug-logging.md](debug-logging.md) |
 

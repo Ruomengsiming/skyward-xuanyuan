@@ -59,4 +59,35 @@ rx_packets delta = 4
 - **判断下行是否真通**：看 `ping` 结果 + `rmnet_skyward` 的 `rx_packets`/`rx_bytes`；
   `rx_dropped` 与 `/proc/net/snmp` 的 `Ip InReceives` 用来区分「到了网卡」还是「进了 IP」。
 - **手机「消失」先查 adb server**：`adb devices` 空但 `Get-PnpDevice` 里还有
-  `Android ADB Interface … 22DDC3A6` 时，是 adb server 挂了，不是手机重启。
+  `Android ADB Interface`（同一台机器）时，是 adb server 挂了，不是手机重启；
+  `adb reconnect offline` 或重启 adb 即可。
+
+## 6. 界面：双卡、SIM PIN、状态栏
+
+![已连接：卡 2 使用中](screenshots/cellular-connected.png)
+
+![未开启时的蜂窝页](screenshots/cellular-off.png)
+
+- 首页「移动数据」行（[截图](screenshots/cellular-home.png)）打开蜂窝页：开关、
+  **每张卡一段**（状态、剩余 PIN 尝试次数、运营商、信号、制式）、**「使用的卡」**
+  选择行（副标题写明自动规则：上次连接成功的卡）、APN 行（名称与来源）。
+- 后端 `View`/`CardView` 快照 + `view()`/`start(subscription, apn)`/`stop()`/
+  `verify_pin(slot, pin)`；宿主每秒注入，UI 不阻塞。
+- **「有网络」只有一个谓词**：`App::online()` = WLAN 已连 **或** 蜂窝已连接。
+  检查更新、GitHub、SUSFS/KSU、Magisk 等要连服务器的页面都用它，所以只有数据
+  呼叫时这些功能照常可用。
+- 状态栏 `Bar.cell: Option<CellMark>`：四柱信号 + 数据图标/速率，与 WLAN 标记
+  并排；没有 modem、没有呼叫、卡被 PIN 挡住时不显示。
+- 卡要求 PIN 时出现 PIN 行 → 掩码输入页（显示是哪个槽、还剩几次）→ 按槽提交，
+  由 `unlock()` 走 UIM Verify PIN；PUK/blocked 只提示、不给输入框。
+
+## 7. 上机验证（2026-12-26）
+
+镜像 `out/skyward-xuanyuan-ui2-20261226.img`（sha256 `40eecfa6…`，两槽已刷）。
+
+打开开关后实测：状态「已连接」；卡 1「就绪」、剩余 PIN 3 次；卡 2「使用中」、
+就绪、5G NR、剩余 PIN 3 次；「使用的卡：卡 2 / 自动：上次连接成功的卡」；APN
+`CMNET`（来自 SIM 卡自带的配置）；状态栏出现信号格与 `0.00 KB/s` 数据速率。
+
+**尚未上机验证**：PIN 输入流程（当时两张卡都未要求 PIN）、检查更新真的经蜂窝
+发出请求（`online()` 有单测）、切卡选择器点开后的交互。

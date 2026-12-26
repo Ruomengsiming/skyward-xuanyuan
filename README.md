@@ -58,6 +58,19 @@ for the image, and a partition the image does not fit in can't be chosen. An
 image in the sparse format is expanded as it is written. While a system update
 waits to be merged, super and the logical partitions in it are not flashed.
 
+### Mobile data
+
+![A data call on the second SIM card](docs/screenshots/cellular-connected.png)
+
+The recovery brings the modem up by itself, registers on the network and dials the
+data call, with no system needed. Both SIM cards are shown, each with its own
+state, PIN attempts, operator and signal; the card the call rides on can be
+chosen, and a card that asks for its PIN opens a masked keypad page. While the
+call is up the status bar shows the signal and the data rate beside the WLAN
+mark, and the pages that reach a server — the update check among them — use it
+as they use a WLAN. The downlink, the uplink and the firmware handling it needs
+are written down in [docs/cellular-conclusion.md](docs/cellular-conclusion.md).
+
 ### Online updates
 
 ![Update the system and Skyward online](slides/en/out/05-updates.png)
