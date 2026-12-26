@@ -59,6 +59,17 @@ impl App {
                 self.refresh();
                 return vec![Effect::Wlan(on)];
             }
+            // Mobile data's switch moves at once too; the runtime then dials
+            // the call or lets it go, and the pages show what it finds.
+            Action::Toggle(Switch::Cellular) => {
+                let cell = self.state.cellular.as_mut().expect("the mobile data switch shows on a phone whose modem the runtime found");
+                let on = !cell.enabled;
+                cell.enabled = on;
+                self.state.cellular_on = on;
+                self.state.cellular_reply = None;
+                self.refresh();
+                return vec![Effect::Cellular(on)];
+            }
             // The zone the system's gave the clock stays as the one chosen,
             // where it is one the pages list.
             Action::Toggle(Switch::SystemTimeZone) => {
@@ -82,7 +93,7 @@ impl App {
                     Switch::ShowPassword => &mut self.state.show_password,
                     Switch::KeepBackups => &mut self.state.keep_backups,
                     Switch::KeepSystems => &mut self.state.keep_systems,
-                    Switch::Wlan | Switch::SystemTimeZone => unreachable!("the switch is turned above"),
+                    Switch::Wlan | Switch::SystemTimeZone | Switch::Cellular => unreachable!("the switch is turned above"),
                 };
                 *on = !*on;
                 let now_on = *on;
@@ -553,6 +564,23 @@ impl App {
                 self.state.layer = Layer::Letters;
                 self.open(Screen::WlanAdd);
             }
+            // The PIN of a card is typed on a page of its own, as a network's
+            // password is, and the keyboard opens on the digits.
+            Action::OpenPin(slot) => {
+                self.ask_pin(slot);
+                return self.arrive_at(Screen::CellularPin);
+            }
+            // The APN is typed on a page of its own, which starts from the
+            // name a call is dialled on: what the call resolved while one
+            // stands, and with none standing the name last applied, since a
+            // field that opened empty under a row naming one would lose that
+            // name the moment Apply was pressed.
+            Action::OpenApn => {
+                let shown = self.state.cellular.as_ref().and_then(|c| c.apn_shown(&self.state.apn_set)).unwrap_or_default();
+                self.state.apn_draft = Line::from(shown.to_string());
+                self.open(Screen::CellularApn);
+                return self.arrive_at(Screen::CellularApn);
+            }
             Action::TypeInto(field) => {
                 let a = self.state.adding.as_mut().expect("the fields are on the page that adds a network");
                 if a.field != field {
@@ -739,6 +767,8 @@ impl App {
             Screen::Editor => return self.state.editor.as_mut().and_then(Editor::bar_field),
             Screen::Rename | Screen::NewFolder | Screen::NewFile => &mut self.state.new_name,
             Screen::WlanPassword => &mut self.state.password,
+            Screen::CellularPin => &mut self.state.pin_digits,
+            Screen::CellularApn => &mut self.state.apn_draft,
             Screen::WlanAdd => {
                 let a = self.state.adding.as_mut().expect("the page adds a network");
                 match a.field {
@@ -887,6 +917,29 @@ impl App {
                             return fx;
                         }
                     }
+                }
+                // A PIN the modem cannot take is turned down here; one it can
+                // goes to the runtime for the card it is of. The field is
+                // emptied either way, since a PIN is nothing the pages keep.
+                Screen::CellularPin => {
+                    let pin = self.state.pin_digits.take();
+                    let slot = self.state.pin_slot;
+                    match valid_pin(&pin) {
+                        true => {
+                            let mut fx = self.back(now);
+                            fx.push(Effect::VerifyPin { slot, pin: Secret(pin) });
+                            return fx;
+                        }
+                        false => self.say(l.pick(texts::toast::SIM_PIN), now),
+                    }
+                }
+                // An empty APN is the ordinary case: the modem is asked for
+                // its own settings, which the card decides.
+                Screen::CellularApn => {
+                    let apn = self.state.apn_draft.to_string().trim().to_string();
+                    let mut fx = self.back(now);
+                    fx.extend(self.apn_asked(apn, now));
+                    return fx;
                 }
                 other => unreachable!("{other:?} shows no keyboard"),
             },

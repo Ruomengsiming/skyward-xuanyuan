@@ -126,6 +126,9 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::WlanPassword => wlan_password(cx),
         Screen::WlanNetwork => wlan_network(cx),
         Screen::WlanAdd => wlan_add(cx),
+        Screen::Cellular => cellular(cx),
+        Screen::CellularPin => cellular_pin(cx),
+        Screen::CellularApn => cellular_apn(cx),
     }
 }
 
@@ -311,6 +314,12 @@ pub fn home_with_active(cx: &Ctx, active: Option<Screen>) -> Frame {
     if let Some(w) = &cx.state.wlan {
         rows.push(Row::new(l.pick(texts::page::WLAN)).icon(BLUE, Icon::Wlan).trail(Trail::Value(fmt::wlan_value(l, w))));
         opens.push(Action::Open(Screen::Wlan));
+    }
+    // Mobile data follows it, on a phone whose modem the runtime found, as
+    // the stock settings put it beside the WLAN.
+    if let Some(cell) = &cx.state.cellular {
+        rows.push(Row::new(l.pick(texts::page::MOBILE_DATA)).icon(GREEN, Icon::Signal).trail(Trail::Value(fmt::cellular_value(l, cell))));
+        opens.push(Action::Open(Screen::Cellular));
     }
     let starts = systems_value(cx);
     if cx.state.offers(Screen::Systems) {
@@ -3443,6 +3452,163 @@ pub fn wlan_network(cx: &Ctx) -> Frame {
     let leave = widgets::list(&mut c, t, f, y + t.m.card_gap, &rows);
     out.extend(hits(&leave.rows, &picks));
     Frame::new(t, fit(c, t, leave.bottom), out, title, top)
+}
+
+/// Mobile data: the switch that asks the runtime for a data call, each card in
+/// the phone with the network it is of and the signal it has, the PIN a card
+/// waits for, the APN the call is dialled on, and what the call was given.
+pub fn cellular(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let title = l.pick(texts::page::MOBILE_DATA);
+    let Some(cell) = s.cellular.as_ref() else {
+        widgets::footnote(&mut c, t, f, top, l.pick(texts::cellular::NOT_RUNNING));
+        return Frame::new(t, c, out, title, top);
+    };
+    // A phone the configuration names no modem for has nothing to offer, and
+    // says what it looked for.
+    if !cell.available {
+        let said = match cell.message.is_empty() {
+            true => l.pick(texts::cellular::NOT_RUNNING).to_string(),
+            false => texts::cellular::unavailable(l, &cell.message),
+        };
+        widgets::footnote(&mut c, t, f, top, &said);
+        return Frame::new(t, c, out, title, top);
+    }
+    let switch = widgets::list(&mut c, t, f, top, &[Row::new(title).trail(Trail::Switch(cell.enabled))]);
+    out.extend(hits(&switch.rows, &[Action::Toggle(Switch::Cellular)]));
+    let mut y = widgets::footnote(&mut c, t, f, switch.bottom, l.pick(texts::cellular::NOTE));
+    // How the connection stands, in the pages' words, and what the runtime
+    // last said where that is a reason.
+    let standing = cell.standing(l).map_or_else(|| cell.state.clone(), str::to_string);
+    y = widgets::footnote(&mut c, t, f, y, &standing);
+    if cell.complains() {
+        y = widgets::footnote(&mut c, t, f, y, &cell.message);
+    }
+    if let Some(reply) = &s.cellular_reply {
+        y = widgets::footnote(&mut c, t, f, y, reply);
+    }
+    // Each card: what state it is in, the network it is of, the signal it has
+    // and the tries its PIN has left, and which card the call is on.
+    for sim in &cell.sims {
+        let mut label = texts::cellular::card(l, u64::from(sim.slot));
+        if cell.active_slot == Some(sim.slot) {
+            label = format!("{label} · {}", l.pick(texts::cellular::ACTIVE));
+        }
+        y = widgets::section(&mut c, t, f, y, &label);
+        let standing = sim.standing(l).map_or_else(|| sim.state.clone(), str::to_string);
+        let mut rows = vec![Row::new(l.pick(texts::cellular::STATE)).trail(Trail::Value(&standing))];
+        let carrier = sim.carrier(l);
+        if let Some(carrier) = &carrier {
+            rows.push(Row::new(l.pick(texts::cellular::CARRIER)).trail(Trail::Value(carrier)));
+        }
+        let signal = sim.dbm.map(|dbm| format!("{dbm} dBm"));
+        if let (Some(level), Some(dbm)) = (sim.fan(), &signal) {
+            rows.push(Row::new(l.pick(texts::cellular::SIGNAL)).fan(level).trail(Trail::Value(dbm)));
+        }
+        if !sim.technology.is_empty() {
+            rows.push(Row::new(l.pick(texts::cellular::TECHNOLOGY)).trail(Trail::Value(&sim.technology)));
+        }
+        let attempts = sim.retries.map(|left| texts::cellular::pin_retries(l, u64::from(left)));
+        if let Some(attempts) = &attempts {
+            rows.push(Row::new(attempts).trail(Trail::None));
+        }
+        let list = widgets::list(&mut c, t, f, y, &rows);
+        y = list.bottom;
+    }
+    // The PIN a card waits for is typed on a page of its own, with the tries
+    // it has left under its row; a card that wants its PUK or that is blocked
+    // is said rather than answered.
+    if let Some(pin) = &cell.pin {
+        let attempts = pin.retries.map(|left| texts::cellular::pin_retries(l, u64::from(left)));
+        let mut row = Row::new(l.pick(texts::cellular::ENTER_PIN));
+        let mut open = None;
+        match (pin.puk, pin.blocked) {
+            (true, _) => row = row.subtitle(l.pick(texts::cellular::PUK_HOW)).trail(Trail::None),
+            (_, true) => row = row.subtitle(l.pick(texts::cellular::BLOCKED_HOW)).trail(Trail::None),
+            _ => {
+                if let Some(attempts) = &attempts {
+                    row = row.subtitle(attempts);
+                }
+                row = row.trail(Trail::Arrow);
+                open = Some(Action::OpenPin(pin.slot));
+            }
+        }
+        let list = widgets::list(&mut c, t, f, y + t.m.card_gap, &[row]);
+        if let Some(action) = open {
+            out.extend(hits(&list.rows, &[action]));
+        }
+        y = list.bottom;
+    }
+    // The APN the call is dialled on, and where it came from under it:
+    // touching it opens the page another one is typed on.
+    let apn = cell.apn_shown(&s.apn_set).map_or_else(|| l.pick(texts::cellular::APN_UNKNOWN).to_string(), str::to_string);
+    let mut apn_row = Row::new(l.pick(texts::cellular::APN)).trail(Trail::Value(&apn));
+    if let Some(from) = cell.apn_from(&s.apn_set, l) {
+        apn_row = apn_row.subtitle(from);
+    }
+    let list = widgets::list(&mut c, t, f, y + t.m.card_gap, &[apn_row]);
+    out.extend(hits(&list.rows, &[Action::OpenApn]));
+    y = list.bottom;
+    // What the call was given, while it is up.
+    if cell.connected {
+        y = widgets::section(&mut c, t, f, y, l.pick(texts::cellular::DETAILS));
+        let mut items = Vec::new();
+        if let Some(address) = &cell.address {
+            items.push(Detail { icon: Outline::Address, title: l.pick(texts::cellular::ADDRESS), value: address.clone() });
+        }
+        if let Some(interface) = &cell.interface {
+            items.push(Detail { icon: Outline::Router, title: l.pick(texts::cellular::INTERFACE), value: interface.clone() });
+        }
+        y = widgets::detail_grid(&mut c, t, f, y, &items);
+    }
+    Frame::new(t, fit(c, t, y), out, title, top)
+}
+
+/// The PIN the card in `s.pin_slot` waits for, typed on the screen's keyboard,
+/// with the tries the card has left under the field.
+pub fn cellular_pin(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let title = l.pick(texts::cellular::ENTER_PIN);
+    // Which card the PIN is for, and what it has left.
+    let sim = s.cellular.as_ref().and_then(|cell| cell.sims.iter().find(|sim| sim.slot == s.pin_slot));
+    let label = texts::cellular::card(l, u64::from(s.pin_slot));
+    let y = widgets::section_first(&mut c, t, f, top, &label);
+    let attempts = sim.and_then(|sim| sim.retries).map(|left| texts::cellular::pin_retries(l, u64::from(left))).unwrap_or_default();
+    // A card that turned to wanting its PUK, or that is blocked, is not
+    // answered from here: the page says so and offers no field.
+    let answered = s.cellular.as_ref().is_none_or(|cell| cell.waiting_for_pin());
+    if !answered {
+        widgets::footnote(&mut c, t, f, y, l.pick(texts::cellular::PUK_HOW));
+        return Frame::new(t, c, out, title, top);
+    }
+    let field = widgets::text_field(&mut c, t, f, y, &s.pin_digits, true);
+    out.push(Hit { rect: field.text.rect, action: Action::Caret });
+    widgets::footnote(&mut c, t, f, field.bottom + t.m.card_gap, &attempts);
+    keyboard_hits(&mut c, t, f, s, l.pick(texts::cellular::UNLOCK), &mut out);
+    Frame { caret: Some(field.caret), fields: vec![(Action::Caret, field.text)], ..Frame::new(t, c, out, title, top) }
+}
+
+/// The APN a data call is dialled on, typed on the screen's keyboard: an empty
+/// one is the ordinary case, where the modem is asked for its own default
+/// settings and the card decides.
+pub fn cellular_apn(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let title = l.pick(texts::cellular::APN);
+    let y = widgets::section_first(&mut c, t, f, top, title);
+    let field = widgets::text_field(&mut c, t, f, y, &s.apn_draft, false);
+    out.push(Hit { rect: field.text.rect, action: Action::Caret });
+    widgets::footnote(&mut c, t, f, field.bottom + t.m.card_gap, l.pick(texts::cellular::APN_HOW));
+    keyboard_hits(&mut c, t, f, s, l.pick(texts::cellular::APN_APPLY), &mut out);
+    Frame { caret: Some(field.caret), fields: vec![(Action::Caret, field.text)], ..Frame::new(t, c, out, title, top) }
 }
 
 /// The file manager, every entry of the folder shown, folders first.

@@ -1,6 +1,6 @@
 use crate::app::{
-    BackupRefusal, Data, EraseStop, FileKind, FileRow, Held, ItemEnd, MountFailure, Part, PartKind, PartStop, Place, Source, TermEnd, BACKUP_PARTS,
-    TIME_ZONES,
+    BackupRefusal, Cellular, Data, EraseStop, FileKind, FileRow, Held, ItemEnd, MountFailure, Part, PartKind, PartStop, Place, Source,
+    TermEnd, BACKUP_PARTS, TIME_ZONES,
 };
 use crate::lang::{Lang, Text};
 use crate::texts;
@@ -974,6 +974,38 @@ pub fn signal_level(dbm: i32) -> u8 {
         d if d >= -80 => 1,
         _ => 0,
     }
+}
+
+/// How many of a mobile data fan's three arcs the modem's four bars light: the
+/// modem counts one bar more than the fan draws, and the fan steps the same
+/// measurement down to them.
+pub fn cell_signal_level(bars: i32) -> u8 {
+    match bars {
+        b if b >= 4 => 3,
+        b if b >= 1 => b as u8,
+        _ => 0,
+    }
+}
+
+/// The carrier a PLMN names, where this build knows one: the MCC and MNC the
+/// modem reads off the serving network, as its digits (`46011`), and the
+/// network that registers with them. None for a PLMN it knows no name for,
+/// which the pages show as the digits themselves rather than as an unknown
+/// carrier, since the digits are what the network actually says.
+pub fn carrier(l: Lang, plmn: &str) -> Option<&'static str> {
+    let name = match plmn {
+        "46011" => texts::carrier::CHINA_TELECOM,
+        "46000" | "46002" | "46007" | "46008" => texts::carrier::CHINA_MOBILE,
+        "46001" | "46006" | "46009" => texts::carrier::CHINA_UNICOM,
+        _ => return None,
+    };
+    Some(l.pick(name))
+}
+
+/// What the home page says beside its mobile data entry: how the connection
+/// stands, as the runtime last read it.
+pub fn cellular_value(l: Lang, c: &Cellular) -> &'static str {
+    c.standing(l).unwrap_or_else(|| l.pick(texts::cellular::UNKNOWN))
 }
 
 /// How fast data goes, `bytes` a second, as the stock status bar writes it

@@ -227,6 +227,10 @@ impl App {
                 self.state.password.clear();
             }
             Screen::WlanNetwork => self.state.details = None,
+            // A PIN and an APN are nothing the pages keep once their page is
+            // left: what is typed there goes with it.
+            Screen::CellularPin => self.state.pin_digits.clear(),
+            Screen::CellularApn => self.state.apn_draft.clear(),
             // A list open over the page closes first.
             Screen::WlanAdd => {
                 if climb && let Some(a) = self.state.adding.as_mut().filter(|a| a.choosing) {

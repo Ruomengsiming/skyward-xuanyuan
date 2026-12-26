@@ -584,6 +584,7 @@ magisk_install = "滑动以安装 Magisk"
 magisk_install_alpha = "滑动以安装 Magisk（Alpha）"
 
 [page]
+mobile_data = "移动数据"
 home = "主页"
 wlan = "WLAN"
 decrypt = "解密"
@@ -943,6 +944,7 @@ in_about = "设置 > 关于本机"
 in_specs = "设置 > 关于本机 > 全部参数与信息"
 
 [search.keys]
+mobile_data = "mobile data yidongshuju ydsj cellular apn sim"
 wlan = "wuxianwangluo wxwl wangluo wl lianwang"
 dual_boot = "shuangxitong sxt qiehuanxitong qhxt duoxitong dxt"
 install = "anzhuang az shuaji sj"
@@ -1386,6 +1388,7 @@ unreadable = "无法读取该 U 盘"
 wanted = "请通过 OTG 连接 U 盘"
 
 [toast]
+sim_pin = "SIM 卡 PIN 是 4 到 8 位数字"
 slide_right = "请按住圆形按钮向右滑动"
 hold_power = "请按住电源键"
 decrypt_first = "请先完成「解密」"
@@ -1598,3 +1601,50 @@ refuse_note = "本机内核不是该镜像所适配的内核。刷入会被拒�
 check = "检查更新"
 new_version = "有新版本 SukiSU {version}；需重新构建打补丁的 init boot 才能使用"
 magisk_first = "请先卸载 Magisk 再安装 SukiSU"
+
+# The networks a PLMN names, where this build knows them: the MCC and MNC the
+# modem reads off the serving network, as its digits.
+[carrier]
+china_telecom = "中国电信"
+china_mobile = "中国移动"
+china_unicom = "中国联通"
+
+# Mobile data: what the pages say of the switch, of each card in the phone, of
+# the PIN a card waits for and of the APN a call is dialled on.
+[cellular]
+note = "关闭后数据连接会结束，调制解调器仍保持开启。"
+state = "状态"
+carrier = "运营商"
+signal = "信号"
+technology = "网络"
+card = "卡 {n}"
+active = "使用中"
+ready = "就绪"
+absent = "未插卡"
+initializing = "正在准备 SIM 卡"
+pin_required = "需要 SIM 卡 PIN"
+puk_required = "需要 SIM 卡 PUK"
+blocked = "SIM 卡已锁定"
+unknown = "未知"
+pin_retries = "剩余 PIN 尝试次数：{n}"
+enter_pin = "输入 SIM 卡 PIN"
+unlock = "解锁"
+puk_how = "这张卡需要 PUK，只有手机系统才能输入。"
+blocked_how = "SIM 卡已锁定，只有它的 PUK 能解开。"
+details = "详情"
+address = "IP 地址"
+interface = "接口"
+apn = "APN"
+apn_unknown = "尚未解析出 APN"
+apn_from_card = "来自 SIM 卡自带的配置"
+apn_from_user = "由你指定"
+apn_how = "留空则使用调制解调器默认设置提供的 APN，由 SIM 卡决定。移动数据开启时，更改会重新拨号；关闭时只留到下次拨号。"
+apn_apply = "应用"
+apn_kept_off = "已保存。移动数据是关闭的，开启后会用它拨号。"
+off = "已关闭"
+starting = "正在开启"
+connecting = "正在连接"
+connected = "已连接"
+failed = "出错停止"
+not_running = "移动数据尚未就绪。"
+unavailable = "此手机无法使用移动数据：{why}"

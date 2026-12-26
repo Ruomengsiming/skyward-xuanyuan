@@ -1,4 +1,5 @@
 use crate::backup;
+use crate::cellular;
 use crate::decrypt::{self, Decryptor};
 use crate::filework;
 use crate::haptics::Haptics;
@@ -37,10 +38,11 @@ use skyward_sys::sleep::{Sleeper, Slept};
 use skyward_sys::uevent;
 use skyward_systems::Who;
 use skyward_ui::app::{
-    App, Asked, BackupAt, BackupEnd, BackupEntry, BackupRefusal, ClashChoice, Data, DownloadEnd, Effect, EraseStop, FileKind, FileOp,
-    FileRow, FileTask, FolderRefused, FsAction, FsRow, Have, Held, ItemEnd, ItemState, JobEnd, Keep, Keys, LeftOut, LeftOutWhy, Log, LogSources,
-    Missing, MountFailure, NotUnlocked, Part, PartKind, PartStop, Place, RenameRefused, Screen, Shot, SkywardEnd, SkywardStage, Target,
-    Touch, UsbDrive, UsbLink, Wipe, DATA_OPENING, DATA_PARTITION, DOWNLOADS, INSTALL_UNFINISHED, USB_DRIVE,
+    App, Asked, BackupAt, BackupEnd, BackupEntry, BackupRefusal, CardView, Cellular, ClashChoice, Data, DownloadEnd, Effect, EraseStop,
+    FileKind, FileOp, FileRow, FileTask, FolderRefused, FsAction, FsRow, Have, Held, ItemEnd, ItemState, JobEnd, Keep, Keys, LeftOut,
+    LeftOutWhy, Log, LogSources, Missing, MountFailure, NotUnlocked, Part, PartKind, PartStop, PinNeeded, Place, RenameRefused, Screen,
+    Shot, SkywardEnd, SkywardStage, Snapshot, Target, Touch, UsbDrive, UsbLink, Wipe, DATA_OPENING, DATA_PARTITION, DOWNLOADS,
+    INSTALL_UNFINISHED, USB_DRIVE,
 };
 use skyward_ui::fmt::TimeZone;
 use skyward_ui::settings::{Keeper, Kept};
@@ -1182,6 +1184,11 @@ fn install_options(app: &App) -> Options {
 /// How often the WLAN page scans while it shows.
 const SCAN_EVERY: Duration = Duration::from_secs(10);
 
+/// How often mobile data is read of the runtime and handed to the pages: it is
+/// what the modem's session last said and what the kernel holds of the link,
+/// both of which are cheap to read, so the pages follow a dial as it goes.
+const CELL_EVERY: Duration = Duration::from_secs(1);
+
 fn wlan_worker(w: &Option<wlan::Worker>) -> Result<&wlan::Worker> {
     w.as_ref().context("the phone's WLAN is not brought up")
 }
@@ -1383,6 +1390,9 @@ struct Pages<'a> {
     /// scans: those kept that hide their names.
     named: Vec<Vec<u8>>,
     scanned_at: Instant,
+    /// When mobile data was last read of the runtime, which is once a second
+    /// while the pages show.
+    cellular_at: Instant,
     /// Asking the update server, and downloading the full package.
     checker: Option<updates::Worker>,
     downloader: Option<updates::Worker>,
@@ -1650,6 +1660,7 @@ impl<'a> Pages<'a> {
             wlan: None,
             named: Vec::new(),
             scanned_at: Instant::now(),
+            cellular_at: Instant::now(),
             checker: None,
             downloader: None,
             skyward_checker: None,
@@ -1862,6 +1873,7 @@ impl<'a> Pages<'a> {
         self.merge_told(now)?;
         self.systems_told(now)?;
         self.wlan_told(now)?;
+        self.cellular_told();
         self.keep_settings(now)?;
         self.updates_told(now)?;
         self.skyward_told(now)?;
@@ -2517,6 +2529,55 @@ impl Pages<'_> {
         Ok(())
     }
 
+    /// How mobile data stands, read once a second and handed to the pages: what
+    /// the modem's session last said, and the link the kernel holds now.
+    ///
+    /// A phone the configuration names no modem for has none, and its pages
+    /// offer none. Nothing here asks the modem anything, so a page that shows
+    /// mobile data never waits on it.
+    fn cellular_told(&mut self) {
+        if self.cellular_at.elapsed() < CELL_EVERY {
+            return;
+        }
+        self.cellular_at = Instant::now();
+        let view = cellular::view();
+        if !view.available {
+            self.app.set_cellular(None);
+            return;
+        }
+        let cards = view
+            .cards
+            .iter()
+            .map(|card| CardView {
+                slot: card.slot,
+                subscription: card.subscription,
+                state: card.state.clone(),
+                retries: card.retries,
+                operator: card.operator.clone(),
+                plmn: card.plmn.clone(),
+                bars: card.bars,
+                dbm: card.dbm,
+                technology: card.technology.clone(),
+            })
+            .collect();
+        let pin_needed = view.pin_needed.as_ref().map(|pin| PinNeeded { slot: pin.slot, retries: pin.retries, blocked: pin.blocked, puk: pin.puk });
+        let snapshot = Snapshot {
+            available: view.available,
+            enabled: view.enabled,
+            connected: view.connected,
+            state: view.state,
+            message: view.message,
+            cards,
+            active_slot: view.active_slot,
+            apn: view.apn,
+            effective_apn: view.effective_apn,
+            address: view.address,
+            interface: view.interface,
+            pin_needed,
+        };
+        self.app.set_cellular(Some(Cellular::from_view(&snapshot)));
+    }
+
     /// Settings changed go into their file a moment after the last change,
     /// while nothing else has /metadata: not in fastboot, whose fastbootd
     /// may, nor while an install, a merge, erasing, a backup or work on
@@ -3129,6 +3190,28 @@ impl Pages<'_> {
                 wlan_worker(&self.wlan)?.send(wlan::Command::Join { ssid, name, security, password: password.0, hidden })
             }
             Effect::LeaveWlan => wlan_worker(&self.wlan)?.send(wlan::Command::Leave),
+            // Mobile data's switch asks the runtime for a call on the card that
+            // is ready, on the APN the user last applied, or lets the call it
+            // holds go. What came of it is the pages' to show: a refusal says
+            // why under the switch, and how the run goes comes back with the
+            // next reading.
+            Effect::Cellular(on) => {
+                let subscription = self.app.cellular_subscription();
+                let apn = (!self.app.state.apn_set.is_empty()).then(|| self.app.state.apn_set.clone());
+                let answer = match on {
+                    true => cellular::start(subscription, apn),
+                    false => cellular::stop(),
+                };
+                self.app.cellular_told(answer.map_err(|e| format!("{e:#}")));
+            }
+            // The PIN is sent on the runtime's own thread, so a modem that
+            // answers slowly or not at all does not hold the pages up.
+            Effect::VerifyPin { slot, pin } => cellular::submit_pin(slot, &pin.0),
+            Effect::SetApn(apn) => {
+                let subscription = self.app.cellular_subscription();
+                let answer = cellular::set_apn(subscription, apn);
+                self.app.cellular_told(answer.map_err(|e| format!("{e:#}")));
+            }
             Effect::CheckUpdate => self.check_update()?,
             Effect::Download(release) => self.download(release, now)?,
             Effect::StopDownload => self.downloader.as_ref().context("there is no download to stop")?.stop(),

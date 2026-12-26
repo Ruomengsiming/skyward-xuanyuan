@@ -589,6 +589,7 @@ magisk_install = "Zum Installieren von Magisk schieben"
 magisk_install_alpha = "Zum Installieren von Magisk (Alpha) schieben"
 
 [page]
+mobile_data = "Mobile data"
 home = "Startseite"
 wlan = "WLAN"
 decrypt = "Entschlüsseln"
@@ -952,6 +953,7 @@ in_about = "Einstellungen > Über das Telefon"
 in_specs = "Einstellungen > Über das Telefon > Alle Spezifikationen"
 
 [search.keys]
+mobile_data = "cellular mobile data apn sim"
 wlan = "netzwerk internet drahtlos funknetz"
 dual_boot = "zweitsystem hauptsystem systemwechsel"
 install = "installieren flashen aufspielen"
@@ -1400,6 +1402,7 @@ unreadable = "Dieser USB-Stick ist nicht lesbar"
 wanted = "USB-Stick über OTG anschließen"
 
 [toast]
+sim_pin = "A SIM PIN is four to eight digits."
 slide_right = "Runden Knopf halten und nach rechts schieben"
 hold_power = "Ein-/Aus-Taste gedrückt halten"
 decrypt_first = "Zuerst entschlüsseln"
@@ -1613,3 +1616,50 @@ refuse_note = "Der Kernel dieses Geräts ist nicht derjenige, für den das Abbil
 check = "Nach Updates suchen"
 new_version = "Neueres SukiSU {version} ist verfügbar; bauen Sie die gepatchte Init-Boot neu, um es zu verwenden"
 magisk_first = "Deinstallieren Sie zuerst Magisk, bevor Sie SukiSU installieren"
+
+# The networks a PLMN names, where this build knows them: the MCC and MNC the
+# modem reads off the serving network, as its digits.
+[carrier]
+china_telecom = "China Telecom"
+china_mobile = "China Mobile"
+china_unicom = "China Unicom"
+
+# Mobile data: what the pages say of the switch, of each card in the phone, of
+# the PIN a card waits for and of the APN a call is dialled on.
+[cellular]
+note = "Turning this off ends the data call. The modem itself stays on."
+state = "Status"
+carrier = "Carrier"
+signal = "Signal"
+technology = "Network"
+card = "SIM {n}"
+active = "In use"
+ready = "Ready"
+absent = "No SIM"
+initializing = "Preparing SIM"
+pin_required = "SIM PIN required"
+puk_required = "SIM PUK required"
+blocked = "SIM blocked"
+unknown = "Unknown"
+pin_retries = "PIN attempts left: {n}"
+enter_pin = "Enter SIM PIN"
+unlock = "Unlock"
+puk_how = "This SIM needs its PUK, which only the phone's own system can enter."
+blocked_how = "This SIM is blocked, and only its PUK opens it."
+details = "Details"
+address = "IP address"
+interface = "Interface"
+apn = "APN"
+apn_unknown = "Not resolved yet"
+apn_from_card = "From the SIM's own profile"
+apn_from_user = "Named by you"
+apn_how = "Leave this empty to use the APN the modem's own settings give, which is what the SIM decides. Changing it dials the call again while mobile data is on; with mobile data off it is kept for the next call."
+apn_apply = "Apply"
+apn_kept_off = "Saved. Mobile data is off, so it will be dialled on when you turn mobile data on."
+off = "Off"
+starting = "Turning on"
+connecting = "Connecting"
+connected = "Connected"
+failed = "Stopped with an error"
+not_running = "Mobile data is not ready yet."
+unavailable = "Mobile data isn't available on this phone: {why}"

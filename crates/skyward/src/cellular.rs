@@ -17,6 +17,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -269,6 +272,21 @@ fn step<T: std::fmt::Display>(name: &str, work: impl FnOnce() -> Result<T>) -> R
 fn told(line: &str) {
     println!("{line}");
     let _ = skyward_sys::kmsg(&format!("cellular: {line}"));
+    note(line);
+}
+
+/// While a session holds the modem, the line it last said is what the pages
+/// show under the switch: it is how far a run that has not ended has come, and
+/// the reason of one that failed.
+///
+/// The readings of a reply's own bytes are left out of it: they are a
+/// screenful of hex rather than a step, and the line the run's log keeps is
+/// where they are read from.
+fn note(line: &str) {
+    if !RUNNING.load(Ordering::Relaxed) || line.len() > 120 {
+        return;
+    }
+    SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()).message = line.to_string();
 }
 
 /// Say one line of the run in the kernel's log alone, for the detail a step
@@ -342,6 +360,32 @@ fn dialing(
     flt_probe: bool,
     port_probe: bool,
 ) -> Result<()> {
+    let held = connect(modem, wifi, apn, subscription, pin, flt_probe, port_probe)?;
+    hold(held.services);
+    Ok(())
+}
+
+/// The client that holds a call, and the APN it was dialled on: the call stays
+/// up for as long as this is kept, and goes when it is dropped.
+struct Held {
+    services: Services,
+    apn: String,
+}
+
+/// Everything [`dialing`] does up to the call being up: the modem brought up,
+/// the card found, the data path programmed and the call started. What it
+/// gives back holds the call, which is what the pages' session keeps until it
+/// is asked to stop.
+#[allow(clippy::too_many_arguments)]
+fn connect(
+    modem: &Modem,
+    wifi: Option<&str>,
+    apn: Option<&str>,
+    subscription: u32,
+    pin: Option<&Path>,
+    flt_probe: bool,
+    port_probe: bool,
+) -> Result<Held> {
     // The first line of the run, and the one that says which run the lines
     // after it belong to where the phone resets before the last of them.
     told(&format!(
@@ -372,7 +416,15 @@ fn dialing(
     step("registration", || registration(&mut services, modem, REGISTERING))?;
     let apn = match apn.filter(|a| !a.is_empty()) {
         Some(named) => named.to_string(),
-        None => step("apn", || resolve_apn(&services))?,
+        // `resolve_apn` answers with the line that says where the name came
+        // from ("ctnet, from 0x002c …"); the call is made with the name itself,
+        // the same way the session path takes it.
+        None => step("apn", || resolve_apn(&services))?
+            .split(", from ")
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
     };
     // The two services the data path is programmed through are not asked for
     // by anything before the call, and the modem registers them after its
@@ -450,8 +502,7 @@ fn dialing(
     if step("bearer-stats", || bearer_stats(&services)).is_err() {
         told("bearer-stats: the dial carries on without the modem's counters");
     }
-    hold(services);
-    Ok(())
+    Ok(Held { services, apn })
 }
 
 /// Keep the call this run made for as long as the environment asks, so that a
@@ -2445,6 +2496,12 @@ impl Pin {
     fn digits(&self) -> &[u8] {
         self.digits.as_bytes()
     }
+
+    /// The PIN typed on the pages' keyboard, held the way a file's is: the
+    /// digits are wiped where they lie once it has been sent.
+    fn held(digits: &str) -> Pin {
+        Pin { digits: digits.to_string(), from: PathBuf::from("the pages' keyboard") }
+    }
 }
 
 impl std::fmt::Display for Pin {
@@ -4039,6 +4096,671 @@ fn resolv(wifi: Option<&str>, servers: &[Ipv4Addr]) -> Result<String> {
 /// association raises and the last it takes down.
 fn carrier(interface: &str) -> bool {
     std::fs::read_to_string(format!("/sys/class/net/{interface}/carrier")).map(|carrier| carrier.trim() == "1").unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// What the pages show of the modem, and what they ask of it.
+//
+// The pages run on the thread that draws them, so nothing here makes them
+// wait on the modem: the modem is worked on a thread of its own, which keeps a
+// snapshot of how far it has come and what it found, and the pages read that
+// snapshot once a second. The snapshot is plain data — no QMI type, no socket
+// — so a page shows mobile data whether the modem is up or not, and whether
+// this run dialled the call or a run of the CLI did before the pages came up.
+// ---------------------------------------------------------------------------
+
+/// One card, as the pages show it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CardView {
+    /// The slot the card is in: 1 or 2.
+    pub slot: u8,
+    /// The subscription a call on this card is bound to: the slot itself, on
+    /// this phone.
+    pub subscription: u8,
+    /// The state UIM reports of the card: `ready`, `pin_required`,
+    /// `puk_required`, `blocked` or `initializing`, and `absent` for a slot no
+    /// card answered in.
+    pub state: String,
+    /// The PIN attempts the card has left, where its status names them.
+    pub retries: Option<u32>,
+    /// The network the card is of, as the SIM names itself, where it names one.
+    pub operator: Option<String>,
+    /// The serving network's MCC and MNC as digits, where the modem named them,
+    /// which is what the pages name the carrier by.
+    pub plmn: Option<String>,
+    /// The signal in four bars, and in dBm, where the modem answered for it.
+    pub bars: Option<u32>,
+    pub dbm: Option<i32>,
+    /// The radio the modem is registered on, as the pages write it.
+    pub technology: String,
+}
+
+/// A card whose PIN the user has to enter.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinNeeded {
+    pub slot: u8,
+    pub retries: Option<u32>,
+    /// The card is blocked: only its PUK opens it.
+    pub blocked: bool,
+    /// The card wants its PUK.
+    pub puk: bool,
+}
+
+/// How mobile data stands, as the pages show it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct View {
+    /// The phone has a modem: the configuration names one and the kernel has
+    /// its subsystem.
+    pub available: bool,
+    /// A data call is asked for, up or not.
+    pub enabled: bool,
+    /// The kernel holds the call's link with an address on it.
+    pub connected: bool,
+    /// The phase the run is in: `off`, `starting`, `connecting`,
+    /// `pin_required`, `puk_required`, `blocked`, `connected` or `failed`.
+    pub state: String,
+    /// What the run last said: its last step, or why it stopped.
+    pub message: String,
+    /// The cards, one for each slot the modem has.
+    pub cards: Vec<CardView>,
+    /// The slot the call is on, once it is up.
+    pub active_slot: Option<u8>,
+    /// The APN asked for, empty where none was.
+    pub apn: String,
+    /// The APN the call was dialled on, as the card named it.
+    pub effective_apn: String,
+    /// The address the call was given, and the interface it rides on.
+    pub address: Option<String>,
+    pub interface: Option<String>,
+    /// The card waiting for its PIN.
+    pub pin_needed: Option<PinNeeded>,
+}
+
+/// The snapshot before anything has been read: no modem, nothing asked for.
+const EMPTY_VIEW: View = View {
+    available: false,
+    enabled: false,
+    connected: false,
+    state: String::new(),
+    message: String::new(),
+    cards: Vec::new(),
+    active_slot: None,
+    apn: String::new(),
+    effective_apn: String::new(),
+    address: None,
+    interface: None,
+    pin_needed: None,
+};
+
+/// What the session last found, which the pages read.
+static SNAPSHOT: Mutex<View> = Mutex::new(EMPTY_VIEW);
+/// Whether a session holds the modem.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+/// What the pages ask the session, while there is one.
+static COMMANDS: Mutex<Option<Sender<Command>>> = Mutex::new(None);
+/// The configuration's modem, read once: every look at the pages asks for it,
+/// and it is the same answer every time.
+static MODEM: OnceLock<Option<Modem>> = OnceLock::new();
+
+/// The configuration a run of the CLI reads by default, which is the one the
+/// pages were started with.
+const DEVICE_CONFIG: &str = "/skyward/device.toml";
+/// How often the session looks again at the cards while it waits for one to be
+/// ready, and at the link while the call is up.
+const SESSION_POLL: Duration = Duration::from_secs(2);
+/// The cards the modem has, by slot.
+const SLOTS: [u8; 2] = [1, 2];
+
+/// What the pages ask the session thread.
+enum Command {
+    /// Let the call go and end the thread.
+    Stop,
+    /// Enter the PIN of the card in this slot.
+    Verify { slot: u8, pin: String },
+    /// Dial the call again on this APN.
+    Apn(String),
+}
+
+/// How mobile data stands now, as the pages read it once a second.
+///
+/// Nothing here asks the modem anything and nothing waits on it: the modem is
+/// worked on the session's thread, which leaves what it found in the snapshot
+/// this reads, and what the kernel holds of the link is read from `/sys` and
+/// `/proc`. So the pages show mobile data whether the modem is up or not, and
+/// a call a run of the CLI dialled before them shows too.
+pub fn view() -> View {
+    let mut view = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let modem = held_modem();
+    view.available = modem.as_ref().is_some_and(|modem| instance(&modem.remoteproc).is_ok());
+    let (interface, address) = modem.as_ref().map(|modem| current_link(&modem.interface_prefix)).unwrap_or_default();
+    view.connected = address.is_some();
+    view.interface = interface;
+    view.address = address;
+    // With no session on, the link the kernel holds is all there is: a call a
+    // run of the CLI left up shows as connected and on, and the call a session
+    // let go shows as off once the session has gone.
+    if !RUNNING.load(Ordering::Relaxed) {
+        view.enabled = view.connected;
+        view.state = String::from(if view.connected { "connected" } else { "off" });
+        view.pin_needed = None;
+    }
+    view
+}
+
+/// The configuration's modem, read from the device's file the first time it is
+/// asked for.
+fn held_modem() -> Option<Modem> {
+    MODEM.get_or_init(|| skyward_config::DeviceConfig::load(DEVICE_CONFIG).ok().and_then(|device| device.modem)).clone()
+}
+
+/// The interface the kernel holds a call on now, and the address it was given:
+/// the link under the modem's own prefix with an address on it.
+fn current_link(prefix: &str) -> (Option<String>, Option<String>) {
+    for link in rmnet::links(prefix) {
+        let held: Vec<String> = rmnet::addresses(&link.name).into_iter().map(|(address, prefix)| format!("{address}/{prefix}")).collect();
+        if !held.is_empty() {
+            return (Some(link.name), Some(held.join(" ")));
+        }
+    }
+    (None, None)
+}
+
+/// Put what the session found in the snapshot the pages read.
+///
+/// The line the run last said is left as [`note`] put it: it is written from
+/// the run's own steps, which this is not.
+fn publish(view: &View) {
+    let mut held = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    held.available = view.available;
+    held.enabled = view.enabled;
+    held.connected = view.connected;
+    held.state = view.state.clone();
+    held.cards = view.cards.clone();
+    held.active_slot = view.active_slot;
+    held.apn = view.apn.clone();
+    held.effective_apn = view.effective_apn.clone();
+    held.address = view.address.clone();
+    held.interface = view.interface.clone();
+    held.pin_needed = view.pin_needed.clone();
+}
+
+/// Say something in place of the line the run last said: what a PIN's entry
+/// answered, or why the run stopped.
+fn tell(line: String) {
+    SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()).message = line;
+}
+
+/// Bring the modem up and dial the data call, on a thread of its own, and keep
+/// the call until [`stop`] is called: the pages' switch turns this on.
+///
+/// `subscription` is the card the call is for, 1 or 2, and `apn` names the call
+/// where the card's own APN is not to be read from the modem. What the run
+/// finds goes into the snapshot [`view`] reads, so the pages show it as it
+/// comes; nothing here makes a page wait.
+pub fn start(subscription: u8, apn: Option<String>) -> Result<()> {
+    let modem = held_modem().context("the configuration describes no modem, so there is nothing to dial with")?;
+    ensure!(SLOTS.contains(&subscription), "{subscription} is not a card's slot");
+    let mut commands = COMMANDS.lock().unwrap_or_else(|e| e.into_inner());
+    if commands.is_some() {
+        return Ok(());
+    }
+    // A session that was told to stop and has not gone yet still holds the
+    // modem: one more on top of it would fight it over the call, so the pages
+    // are told to ask again rather than the call being asked for twice.
+    ensure!(!RUNNING.load(Ordering::Relaxed), "the session that held the modem is still ending, so the call is not asked for again yet");
+    let (tx, rx) = mpsc::channel();
+    *commands = Some(tx);
+    RUNNING.store(true, Ordering::Relaxed);
+    let started = std::thread::Builder::new().name(String::from("cellular-session")).spawn(move || {
+        hold_session(modem, subscription, apn, rx);
+        RUNNING.store(false, Ordering::Relaxed);
+        *COMMANDS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    });
+    match started {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            RUNNING.store(false, Ordering::Relaxed);
+            *commands = None;
+            Err(anyhow!("no thread to work the modem on: {e}"))
+        }
+    }
+}
+
+/// Let the call go: the session that holds it ends, and the link goes with it.
+///
+/// With no session on, what the kernel holds of the call is taken away, which
+/// is how a call a run of the CLI left is ended from the pages.
+pub fn stop() -> Result<()> {
+    let commands = COMMANDS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match commands {
+        Some(tx) => {
+            let _ = tx.send(Command::Stop);
+            Ok(())
+        }
+        None => {
+            if rmnet::exists(LINK) {
+                rmnet::delete_link(LINK).context("take the call's link away")?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Dial the call on another APN: one that is up is dialled again on it, and
+/// with nothing dialling the name is kept for the next call.
+pub fn set_apn(subscription: u8, apn: String) -> Result<()> {
+    SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()).apn = apn.clone();
+    let commands = COMMANDS.lock().unwrap_or_else(|e| e.into_inner());
+    match commands.as_ref() {
+        Some(tx) => tx.send(Command::Apn(apn)).map_err(|_| anyhow!("the session that held the modem is gone")).map(|_| ()),
+        None => {
+            drop(commands);
+            start(subscription, Some(apn))
+        }
+    }
+}
+
+/// Enter the card's PIN in `slot`, and say how many tries it has left.
+///
+/// A wrong PIN is counted against the card, so this is offered once: the
+/// answer of a refusal is the tries it has left, and nothing retries it here.
+pub fn verify_pin(slot: u8, pin: &str) -> Result<String> {
+    let services = Services::wait(&[service::UIM], &[service::UIM], SERVICES).context("open a QRTR socket to the modem's UIM service")?;
+    verify(&services, slot, pin)
+}
+
+/// Enter the PIN of the card in `slot`, on the client `services` holds.
+fn verify(services: &Services, slot: u8, pin: &str) -> Result<String> {
+    ensure!(
+        (4..=8).contains(&pin.len()) && pin.bytes().all(|byte| byte.is_ascii_digit()),
+        "a PIN is four to eight digits, and nothing of it is said here"
+    );
+    let cards = card_status(services).context("UIM GetCardStatus")?;
+    let card = cards.iter().find(|card| card.slot == slot).with_context(|| format!("the card status names no card in slot {slot}"))?;
+    let tries = unlock(services, card, &Pin::held(pin))?;
+    Ok(format!("unlocked, {tries} tries left"))
+}
+
+/// Send a PIN the pages typed to the card in `slot`, on the thread that holds
+/// the modem where there is one and on a thread of its own otherwise. What it
+/// answers is left in the snapshot for the pages to read, so the pages are
+/// never made to wait on the modem's reply.
+pub fn submit_pin(slot: u8, pin: &str) {
+    let commands = COMMANDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tx) = commands.as_ref()
+        && tx.send(Command::Verify { slot, pin: pin.to_string() }).is_ok()
+    {
+        return;
+    }
+    drop(commands);
+    let (slot, mut pin) = (slot, pin.to_string());
+    let started = std::thread::Builder::new().name(String::from("cellular-pin")).spawn(move || {
+        let answer = verify_pin(slot, &pin);
+        wipe(&mut pin);
+        match answer {
+            Ok(said) => tell(said),
+            Err(e) => tell(format!("{e:#}")),
+        }
+    });
+    if started.is_err() {
+        tell(String::from("no thread to send the PIN on"));
+    }
+}
+
+/// Overwrite a PIN where it lies, as [`Pin`] does when it is dropped.
+fn wipe(text: &mut str) {
+    // SAFETY: the text is owned here and goes out of scope next; zeros are
+    // valid UTF-8, so the string stays one until it is dropped.
+    unsafe {
+        for byte in text.as_bytes_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+}
+
+/// What the session thread runs: the modem up, the card ready, the call up,
+/// and the call kept until the pages ask it to stop.
+fn hold_session(modem: Modem, subscription: u8, apn: Option<String>, rx: Receiver<Command>) {
+    let mut view = View {
+        available: true,
+        enabled: true,
+        state: String::from("starting"),
+        apn: apn.clone().unwrap_or_default(),
+        ..View::default()
+    };
+    publish(&view);
+    // The modem, by the steps a run of the CLI takes: all of them are
+    // idempotent, so a modem an earlier run brought up is found and left as it
+    // is.
+    let services = match bring_up(&modem) {
+        Ok(services) => services,
+        Err(e) => return failed(view, &e),
+    };
+    // Awake before anything is read of it: a modem in low power reads no card.
+    if let Err(e) = online(&services) {
+        return failed(view, &e);
+    }
+    // The card the call is bound to has to be ready, and one that wants its
+    // PIN, its PUK or that is blocked is the user's to answer: the pages show
+    // it while this waits, and a PIN typed there comes in here.
+    let Some(slot) = await_card(&services, subscription, &mut view, &rx) else {
+        return ended(view);
+    };
+    view.cards = card_views(&services, None, None);
+    // The APN the card names is read once the data path is bound to it, so
+    // that the name the call is dialled on is the card's own and not what was
+    // said of where it was found.
+    let mut named = apn.filter(|named| !named.is_empty());
+    loop {
+        view.state = String::from("connecting");
+        view.enabled = true;
+        view.pin_needed = None;
+        publish(&view);
+        if let Err(e) = bind(&services, u32::from(slot)) {
+            return failed(view, &e);
+        }
+        let apn = match named.clone() {
+            Some(named) => named,
+            None => match resolve_apn(&services) {
+                Ok(found) => bare_apn(&found),
+                Err(e) => return failed(view, &e),
+            },
+        };
+        // The name the user gave, if any, is what the pages name as theirs;
+        // the one dialled is the card's own where none was given.
+        view.effective_apn = apn.clone();
+        view.cards = card_views(&services, Some(slot), Some(&network_read(&services)));
+        publish(&view);
+        let held = match connect(&modem, None, Some(&apn), u32::from(slot), None, false, false) {
+            Ok(held) => held,
+            Err(e) => return failed(view, &e),
+        };
+        // Up: what the call was given, and the card it is on.
+        let (interface, address) = current_link(&modem.interface_prefix);
+        view.state = String::from("connected");
+        view.connected = true;
+        view.active_slot = Some(slot);
+        view.interface = interface;
+        view.address = address;
+        view.effective_apn = held.apn.clone();
+        view.cards = card_views(&held.services, Some(slot), Some(&network_read(&held.services)));
+        publish(&view);
+        tell(String::new());
+        // Keep the call until the pages ask it to stop, reading the link and
+        // the cards again as it stands: the card can be taken out, and the
+        // link can go while the modem still holds the call.
+        let again;
+        loop {
+            match rx.recv_timeout(SESSION_POLL) {
+                Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                    drop(held);
+                    let _ = rmnet::delete_link(LINK);
+                    return ended(view);
+                }
+                Ok(Command::Verify { slot: asked, pin }) => {
+                    let answer = verify(&held.services, asked, &pin);
+                    tell(match answer {
+                        Ok(said) => said,
+                        Err(e) => format!("{e:#}"),
+                    });
+                    continue;
+                }
+                Ok(Command::Apn(next)) => {
+                    // The name the user gave, which the pages name as theirs
+                    // while the call is dialled again on it.
+                    view.apn = next.clone();
+                    again = Some(next);
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let (interface, address) = current_link(&modem.interface_prefix);
+            view.cards = card_views(&held.services, Some(slot), Some(&network_read(&held.services)));
+            if address.is_none() {
+                // The call is gone from the kernel: nothing to keep any more.
+                drop(held);
+                view.connected = false;
+                view.state = String::from("failed");
+                view.interface = None;
+                view.address = None;
+                publish(&view);
+                tell(String::from("the call's link is gone from the kernel, so the call is not up any more"));
+                return ended_after_failure(view);
+            }
+            view.interface = interface;
+            view.address = address;
+            publish(&view);
+        }
+        // Another APN: the call this one holds goes, and the next is dialled.
+        drop(held);
+        let _ = rmnet::delete_link(LINK);
+        named = again;
+    }
+}
+
+/// Wait for the card the call is bound to to be ready, saying what each look
+/// found in `view` and reading the PIN the pages type.
+///
+/// It gives back the slot of the card the call goes on, and nothing where the
+/// pages asked the call to stop: the two cards are looked at together, and a
+/// card that will not serve the call does not hold it up while the other one
+/// is ready.
+fn await_card(services: &Services, subscription: u8, view: &mut View, rx: &Receiver<Command>) -> Option<u8> {
+    loop {
+        match card_status(services) {
+            Ok(cards) => {
+                view.cards = slot_views(&cards, None, None);
+                match picked(&cards, subscription) {
+                    Pick::Ready(card) => return Some(card.slot),
+                    Pick::Pin(card) => {
+                        view.state = String::from("pin_required");
+                        view.pin_needed = Some(PinNeeded {
+                            slot: card.slot,
+                            retries: Some(u32::from(card.retries)),
+                            blocked: false,
+                            puk: false,
+                        });
+                    }
+                    Pick::Puk => {
+                        view.state = String::from("puk_required");
+                        view.pin_needed = Some(PinNeeded { slot: subscription, retries: tries_of(&cards, subscription).map(u32::from), blocked: false, puk: true });
+                    }
+                    Pick::Blocked => {
+                        view.state = String::from("blocked");
+                        view.pin_needed = Some(PinNeeded { slot: subscription, retries: tries_of(&cards, subscription).map(u32::from), blocked: true, puk: false });
+                    }
+                    Pick::Wait => {
+                        view.state = String::from("starting");
+                        view.pin_needed = None;
+                    }
+                }
+            }
+            // A status that cannot be read says nothing of the cards: a modem
+            // in the middle of its own reset answers none, and the look after
+            // this one is what says whether the card is there.
+            Err(e) => {
+                view.state = String::from("starting");
+                view.pin_needed = None;
+                tell(format!("{e:#}"));
+            }
+        }
+        publish(view);
+        match rx.recv_timeout(SESSION_POLL) {
+            Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return None,
+            Ok(Command::Verify { slot, pin }) => {
+                let answer = verify(services, slot, &pin);
+                tell(match answer {
+                    Ok(said) => said,
+                    Err(e) => format!("{e:#}"),
+                });
+            }
+            Ok(Command::Apn(named)) => view.apn = named,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// The session stopped before the call was asked for: nothing is asked for any
+/// more.
+fn ended(mut view: View) {
+    view.enabled = false;
+    view.connected = false;
+    view.state = String::from("off");
+    view.pin_needed = None;
+    view.interface = None;
+    view.address = None;
+    publish(&view);
+    tell(String::new());
+}
+
+/// The call went while it was being kept: it is not asked for again by itself,
+/// and what went is what the pages show.
+fn ended_after_failure(mut view: View) {
+    view.enabled = false;
+    view.pin_needed = None;
+    publish(&view);
+}
+
+/// The session stopped on an error: what went wrong is what the pages show
+/// under the switch.
+fn failed(mut view: View, error: &anyhow::Error) {
+    view.enabled = false;
+    view.connected = false;
+    view.state = String::from("failed");
+    view.pin_needed = None;
+    publish(&view);
+    tell(format!("{error:#}"));
+}
+
+/// What the pages show of the cards, with what the modem says of the network
+/// only for the card the call is on.
+fn card_views(services: &Services, active: Option<u8>, serving: Option<&Serving>) -> Vec<CardView> {
+    match card_status(services) {
+        Ok(cards) => slot_views(&cards, active, serving),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// One entry per slot the modem has, whatever answered: a slot no card
+/// answered in is said as `absent` rather than left out, so that a phone with
+/// two cards shows both.
+fn slot_views(cards: &[Card], active: Option<u8>, serving: Option<&Serving>) -> Vec<CardView> {
+    SLOTS
+        .iter()
+        .map(|&slot| match cards.iter().find(|card| card.slot == slot) {
+            Some(card) => {
+                let mut view = CardView {
+                    slot,
+                    subscription: slot,
+                    state: card.state.to_string(),
+                    retries: Some(u32::from(card.retries)),
+                    ..CardView::default()
+                };
+                if active == Some(slot)
+                    && let Some(serving) = serving
+                {
+                    view.plmn = serving.plmn.clone();
+                    view.dbm = serving.dbm;
+                    view.bars = serving.bars;
+                    view.technology = serving.technology.clone();
+                }
+                view
+            }
+            None => CardView { slot, subscription: slot, state: String::from("absent"), ..CardView::default() },
+        })
+        .collect()
+}
+
+/// What the modem says of the network it serves, for the card the call is on.
+#[derive(Default)]
+struct Serving {
+    plmn: Option<String>,
+    dbm: Option<i32>,
+    bars: Option<u32>,
+    technology: String,
+}
+
+/// Ask the modem's network service what it serves and how strongly: read once
+/// the data path is bound to a card, since the network the modem serves is the
+/// bound card's. A reading the modem does not answer leaves its field out
+/// rather than guessed at.
+fn network_read(services: &Services) -> Serving {
+    let mut serving = Serving::default();
+    let Ok(nas) = services.endpoint(service::NAS) else { return serving };
+    let mut c = services.client();
+    if let Ok(reply) = sent(&mut c, nas, 0x0024, &[], REPLY)
+        && said(&reply) == qmi::Outcome::Done
+    {
+        let body = qmi::body(&reply);
+        if let Some(system) = field(body, 0x01) {
+            serving.technology = radio_of(&system);
+        }
+        serving.plmn = field(body, 0x02).map(|plmn| plmn_of(&plmn)).filter(|plmn| !plmn.is_empty());
+    }
+    if let Ok(reply) = sent(&mut c, nas, 0x0020, &[], REPLY)
+        && said(&reply) == qmi::Outcome::Done
+        && let Some(dbm) = field(qmi::body(&reply), 0x01).and_then(|info| info.get(2).copied()).map(|dbm| i32::from(dbm as i8))
+    {
+        serving.dbm = Some(dbm);
+        serving.bars = Some(bars_of(dbm));
+    }
+    serving
+}
+
+/// The radio the serving system names, as the pages write it: the last of
+/// those it lists, which is the one the modem is registered on.
+fn radio_of(system: &[u8]) -> String {
+    let count = system.get(4).copied().unwrap_or(0) as usize;
+    let radios = system.get(5..5 + count).unwrap_or(&[]);
+    match radios.last() {
+        Some(0x0c) => "5G NR",
+        Some(0x08) => "LTE",
+        Some(0x09) => "TD-SCDMA",
+        Some(0x05) => "UMTS",
+        Some(0x04) => "GSM",
+        Some(0x02) => "EVDO",
+        Some(0x01) => "CDMA1X",
+        _ => "",
+    }
+    .to_string()
+}
+
+/// The PLMN as its digits, which is what the pages name the network by: the
+/// MCC and the MNC, each digit a nibble of the three bytes the modem sent, and
+/// a nibble of 0xF saying the MNC has no more digits. Anything else is no PLMN
+/// at all rather than a guess at one.
+fn plmn_of(plmn: &[u8]) -> String {
+    let mut digits = String::new();
+    for byte in plmn.iter().take(3) {
+        for nibble in [byte & 0x0f, byte >> 4] {
+            if nibble == 0x0f {
+                continue;
+            }
+            if nibble > 9 {
+                return String::new();
+            }
+            digits.push(char::from(b'0' + nibble));
+        }
+    }
+    if digits.len() == 5 || digits.len() == 6 { digits } else { String::new() }
+}
+
+/// The signal in four bars, out of the dBm the modem gave: the thresholds the
+/// stock status bar draws its bars at.
+fn bars_of(dbm: i32) -> u32 {
+    match dbm {
+        d if d >= -75 => 4,
+        d if d >= -85 => 3,
+        d if d >= -95 => 2,
+        d if d >= -105 => 1,
+        _ => 0,
+    }
+}
+
+/// The APN the card names, without what [`with_skipped`] said of where it was
+/// found: the name the modem is asked to dial.
+fn bare_apn(said: &str) -> String {
+    said.split(", from ").next().unwrap_or(said).trim().to_string()
 }
 
 #[cfg(test)]

@@ -65,6 +65,9 @@ pub enum Icon {
     Battery,
     /// Two phones, the one behind showing round the one in front.
     Systems,
+    /// Four bars rising to the right, as the phone's own status bar shows the
+    /// signal of the network mobile data is on.
+    Signal,
 }
 
 /// The stock icons' box: every outline here is laid out in it.
@@ -346,6 +349,16 @@ const SYSTEMS: &[Part] = &[
     cut(Shape::Line("M14.4,20.2H18", 1.3)),
 ];
 
+/// Four bars of the signal, each a stadium shape rising to the right: their
+/// bottoms stand on one line and their tops on four, as the stock status bar
+/// draws them.
+const SIGNAL: &[Part] = &[
+    add(Shape::Fill("M7.3,16A1.4,1.4 0 0 1 10.1,16V19.5A1.4,1.4 0 0 1 7.3,19.5Z")),
+    add(Shape::Fill("M10.9,13.5A1.4,1.4 0 0 1 13.7,13.5V19.5A1.4,1.4 0 0 1 10.9,19.5Z")),
+    add(Shape::Fill("M14.5,11A1.4,1.4 0 0 1 17.3,11V19.5A1.4,1.4 0 0 1 14.5,19.5Z")),
+    add(Shape::Fill("M18.1,8.5A1.4,1.4 0 0 1 20.9,8.5V19.5A1.4,1.4 0 0 1 18.1,19.5Z")),
+];
+
 /// What `icon`'s glyph is drawn from, and at what share of its size.
 fn outline(icon: Icon) -> (&'static [Part], f32) {
     match icon {
@@ -371,6 +384,7 @@ fn outline(icon: Icon) -> (&'static [Part], f32) {
         Icon::Wlan => (WLAN, 1.0),
         Icon::Battery => (BATTERY, 1.0),
         Icon::Systems => (SYSTEMS, 1.0),
+        Icon::Signal => (SIGNAL, 1.0),
     }
 }
 
@@ -500,7 +514,7 @@ fn path(d: &str) -> tiny_skia::Path {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 22] = [
+    const ALL: [Icon; 23] = [
         Icon::Install,
         Icon::Backup,
         Icon::Restore,
@@ -523,6 +537,7 @@ mod tests {
         Icon::Wlan,
         Icon::Battery,
         Icon::Systems,
+        Icon::Signal,
     ];
 
     /// Pixels a unit of the box takes in these tests.

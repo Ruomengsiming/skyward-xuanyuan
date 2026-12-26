@@ -584,6 +584,7 @@ magisk_install = "スライドして Magisk をインストール"
 magisk_install_alpha = "スライドして Magisk（Alpha）をインストール"
 
 [page]
+mobile_data = "Mobile data"
 home = "ホーム"
 wlan = "Wi-Fi"
 decrypt = "復号"
@@ -943,6 +944,7 @@ in_about = "設定 > デバイス情報"
 in_specs = "設定 > デバイス情報 > すべての仕様"
 
 [search.keys]
+mobile_data = "cellular mobile data apn sim"
 wlan = "waifai nettowaku musen"
 dual_boot = "dyuarubuto duarubuto sekandoshisutemu kirikae"
 install = "insutoru furasshu yaku"
@@ -1386,6 +1388,7 @@ unreadable = "この USB ドライブは読み取れません"
 wanted = "OTG で USB ドライブを接続してください"
 
 [toast]
+sim_pin = "A SIM PIN is four to eight digits."
 slide_right = "丸いボタンを押したまま右へスライドしてください"
 hold_power = "電源ボタンを長押ししてください"
 decrypt_first = "先に復号してください"
@@ -1599,3 +1602,50 @@ refuse_note = "この端末のカーネルは、イメージが対応するカ�
 check = "アップデートを確認"
 new_version = "新しい SukiSU {version} が利用可能です。使うにはパッチ適用済み init boot を再構築してください"
 magisk_first = "SukiSU をインストールする前に Magisk をアンインストールしてください"
+
+# The networks a PLMN names, where this build knows them: the MCC and MNC the
+# modem reads off the serving network, as its digits.
+[carrier]
+china_telecom = "China Telecom"
+china_mobile = "China Mobile"
+china_unicom = "China Unicom"
+
+# Mobile data: what the pages say of the switch, of each card in the phone, of
+# the PIN a card waits for and of the APN a call is dialled on.
+[cellular]
+note = "Turning this off ends the data call. The modem itself stays on."
+state = "Status"
+carrier = "Carrier"
+signal = "Signal"
+technology = "Network"
+card = "SIM {n}"
+active = "In use"
+ready = "Ready"
+absent = "No SIM"
+initializing = "Preparing SIM"
+pin_required = "SIM PIN required"
+puk_required = "SIM PUK required"
+blocked = "SIM blocked"
+unknown = "Unknown"
+pin_retries = "PIN attempts left: {n}"
+enter_pin = "Enter SIM PIN"
+unlock = "Unlock"
+puk_how = "This SIM needs its PUK, which only the phone's own system can enter."
+blocked_how = "This SIM is blocked, and only its PUK opens it."
+details = "Details"
+address = "IP address"
+interface = "Interface"
+apn = "APN"
+apn_unknown = "Not resolved yet"
+apn_from_card = "From the SIM's own profile"
+apn_from_user = "Named by you"
+apn_how = "Leave this empty to use the APN the modem's own settings give, which is what the SIM decides. Changing it dials the call again while mobile data is on; with mobile data off it is kept for the next call."
+apn_apply = "Apply"
+apn_kept_off = "Saved. Mobile data is off, so it will be dialled on when you turn mobile data on."
+off = "Off"
+starting = "Turning on"
+connecting = "Connecting"
+connected = "Connected"
+failed = "Stopped with an error"
+not_running = "Mobile data is not ready yet."
+unavailable = "Mobile data isn't available on this phone: {why}"

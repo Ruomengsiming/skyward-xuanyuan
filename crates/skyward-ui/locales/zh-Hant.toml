@@ -584,6 +584,7 @@ magisk_install = "滑動以安裝 Magisk"
 magisk_install_alpha = "滑動以安裝 Magisk（Alpha）"
 
 [page]
+mobile_data = "行動數據"
 home = "主頁"
 wlan = "Wi-Fi"
 decrypt = "解密"
@@ -943,6 +944,7 @@ in_about = "設定 > 關於手機"
 in_specs = "設定 > 關於手機 > 全部規格與資訊"
 
 [search.keys]
+mobile_data = "mobile data xingdongshuju xdsj cellular apn sim"
 wlan = "wuxianwangluo wxwl wangluo wl lianwang"
 dual_boot = "shuangxitong sxt qiehuanxitong qhxt duoxitong dxt"
 install = "anzhuang az shuaji sj"
@@ -1386,6 +1388,7 @@ unreadable = "無法讀取這個 USB 隨身碟"
 wanted = "請透過 OTG 連接 USB 隨身碟"
 
 [toast]
+sim_pin = "SIM 卡 PIN 是 4 到 8 位數字"
 slide_right = "請按住圓形按鈕向右滑動"
 hold_power = "請按住電源鍵"
 decrypt_first = "請先完成「解密」"
@@ -1598,3 +1601,50 @@ refuse_note = "本機核心不是該映像所適配的核心。寫入會被拒�
 check = "檢查更新"
 new_version = "有新版本 SukiSU {version}；需重新構建打補丁的 init boot 才能使用"
 magisk_first = "請先卸载 Magisk 再安裝 SukiSU"
+
+# The networks a PLMN names, where this build knows them: the MCC and MNC the
+# modem reads off the serving network, as its digits.
+[carrier]
+china_telecom = "中國電信"
+china_mobile = "中國移動"
+china_unicom = "中國聯通"
+
+# Mobile data: what the pages say of the switch, of each card in the phone, of
+# the PIN a card waits for and of the APN a call is dialled on.
+[cellular]
+note = "關閉後資料連線會結束，數據機仍保持開啟。"
+state = "狀態"
+carrier = "電信業者"
+signal = "訊號"
+technology = "網路"
+card = "卡 {n}"
+active = "使用中"
+ready = "就緒"
+absent = "未插卡"
+initializing = "正在準備 SIM 卡"
+pin_required = "需要 SIM 卡 PIN"
+puk_required = "需要 SIM 卡 PUK"
+blocked = "SIM 卡已鎖定"
+unknown = "未知"
+pin_retries = "剩餘 PIN 嘗試次數：{n}"
+enter_pin = "輸入 SIM 卡 PIN"
+unlock = "解鎖"
+puk_how = "這張卡需要 PUK，只有手機系統才能輸入。"
+blocked_how = "SIM 卡已鎖定，只有它的 PUK 能解開。"
+details = "詳情"
+address = "IP 位址"
+interface = "介面"
+apn = "APN"
+apn_unknown = "尚未解析出 APN"
+apn_from_card = "來自 SIM 卡自帶的設定"
+apn_from_user = "由你指定"
+apn_how = "留空則使用數據機預設設定提供的 APN，由 SIM 卡決定。行動數據開啟時，變更會重新撥號；關閉時只留到下次撥號。"
+apn_apply = "套用"
+apn_kept_off = "已儲存。行動數據是關閉的，開啟後會用它撥號。"
+off = "已關閉"
+starting = "正在開啟"
+connecting = "正在連線"
+connected = "已連線"
+failed = "出錯停止"
+not_running = "行動數據尚未就緒。"
+unavailable = "此手機無法使用行動數據：{why}"

@@ -40,6 +40,7 @@ use std::collections::BTreeSet;
 mod act;
 mod backup;
 mod brightness;
+mod cellular;
 mod decrypt;
 mod draw;
 mod editing;
@@ -73,6 +74,7 @@ mod wlan;
 
 pub use backup::*;
 pub use brightness::*;
+pub use cellular::*;
 pub use decrypt::*;
 pub use entry::*;
 pub use filesystem::*;
@@ -228,6 +230,13 @@ pub enum Screen {
     /// A network added by hand: its name, how it is protected and its
     /// password, typed on the screen's keyboard.
     WlanAdd,
+    /// Mobile data: the switch, each card in the phone, the PIN a card waits
+    /// for, and what the data call was given.
+    Cellular,
+    /// The PIN of the card waiting for one, typed on the screen's keyboard.
+    CellularPin,
+    /// The APN a data call is dialled on, typed on the screen's keyboard.
+    CellularApn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -463,6 +472,10 @@ pub enum Action {
     Rescan,
     /// Open the page that adds a network by hand.
     AddNetwork,
+    /// Open the page the PIN of the card in this slot is typed on.
+    OpenPin(u8),
+    /// Open the page the APN is typed on.
+    OpenApn,
     /// Type into this field of the page that adds a network.
     TypeInto(Field),
     /// The field of a page that has one: a finger on its text puts the
@@ -733,6 +746,16 @@ pub enum Effect {
     /// with comes back with [`App::wlan_joined`].
     JoinWlan { ssid: Vec<u8>, name: String, security: Security, password: Secret, hidden: bool },
     LeaveWlan,
+    /// Bring the modem up and dial its data call for the card in
+    /// `subscription`, or let the call go; how it stands comes back with
+    /// [`App::set_cellular`].
+    Cellular(bool),
+    /// Enter the PIN of the card in `slot`, telling how it went with
+    /// [`App::set_cellular`] once the runtime has read the card again.
+    VerifyPin { slot: u8, pin: Secret },
+    /// Dial the data call on this APN, or keep it for the next call where
+    /// nothing is dialling now.
+    SetApn(String),
     /// Ask the update server for the newest system, telling what it
     /// answered with [`App::update_checked`].
     CheckUpdate,

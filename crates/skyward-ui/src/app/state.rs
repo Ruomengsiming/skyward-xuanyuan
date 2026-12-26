@@ -279,6 +279,23 @@ pub struct State {
     /// The module whose remove mark a page's row has folded out, by its
     /// place in the list it shows; none until the mark is touched.
     pub module_removing: Option<usize>,
+    /// Mobile data, as the runtime last read it; none on a phone whose modem
+    /// the configuration does not name.
+    pub cellular: Option<Cellular>,
+    /// Mobile data's switch as it was last turned, which the runtime is told
+    /// of; nothing is kept of it between starts, since the modem is the
+    /// phone's to start.
+    pub cellular_on: bool,
+    /// What the runtime answered a command with, where it would not do it.
+    pub cellular_reply: Option<String>,
+    /// The PIN typed on the page the card waiting for one is answered on, and
+    /// the slot that card is in.
+    pub pin_digits: Line,
+    pub pin_slot: u8,
+    /// The APN typed on its page, and the name the user last applied, which
+    /// is what the next call is dialled on.
+    pub apn_draft: Line,
+    pub apn_set: String,
 }
 
 impl Default for State {
@@ -393,6 +410,13 @@ impl Default for State {
             sukisu: None,
             sukisu_check: SukiSUCheck::Idle,
             module_removing: None,
+            cellular: None,
+            cellular_on: false,
+            cellular_reply: None,
+            pin_digits: Line::default(),
+            pin_slot: 1,
+            apn_draft: Line::default(),
+            apn_set: String::new(),
         }
     }
 }
