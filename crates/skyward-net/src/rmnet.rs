@@ -64,6 +64,22 @@ const IFLA_LINKINFO: u16 = 18;
 const IFLA_INFO_KIND: u16 = 1;
 const IFLA_INFO_DATA: u16 = 2;
 const IFLA_RMNET_MUX_ID: u16 = 1;
+const IFLA_RMNET_FLAGS: u16 = 2;
+
+/// The two bits of `ifla_rmnet_flags` this link asks for.
+///
+/// `INGRESS_DEAGGREGATION` (1 << 0) makes rmnet take the aggregated buffer
+/// apart instead of leaving it to the IPA. `INGRESS_MAP_CKSUMV5` (1 << 4)
+/// is the one that says the 4 bytes after the MAP header are the version 5
+/// checksum header: the IPA is told to offload the downlink checksum, so every
+/// frame it hands up is MAP header + 4-byte checksum header + payload. Without
+/// this bit rmnet pulls only the MAP header and passes the checksum header on
+/// as if it were the IP header — the first nibble is not 4, no protocol
+/// handler matches, and the core drops the frame (`rx_dropped` rises, the
+/// interface's own `rx_packets` already has it).
+const RMNET_INGRESS_DEAGGREGATION: u32 = 1 << 0;
+const RMNET_INGRESS_MAP_CKSUMV5: u32 = 1 << 4;
+const RMNET_FLAGS: u32 = RMNET_INGRESS_DEAGGREGATION | RMNET_INGRESS_MAP_CKSUMV5;
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
 const RTA_DST: u16 = 1;
@@ -287,6 +303,108 @@ pub fn ipa(link: &str, words: [u32; 6]) -> Result<Answer> {
         words[0],
         refused.join("; ")
     )
+}
+
+/// The ioctl a V2 data-path request is sent through, and the type that asks for
+/// the egress pipes to be set up.
+const IPA_IOCTL_V2: u64 = 0x89fe;
+const EGRESS_FORMAT_V2: u32 = 0x0000;
+
+/// One egress pipe's parameters, `struct rmnet_egress_param` field for field.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct EgressParam {
+    pub egress_ep_type: u32,
+    pub pipe_setup_status: u32,
+    pub cs_offload_en: u32,
+    pub aggr_en: u32,
+    pub ulso_en: u32,
+    pub ipid_min_max_idx: u32,
+    pub int_modt: u32,
+    pub int_modc: u32,
+}
+
+/// `struct egress_format_v2`: where the pipe parameters are and how many.
+#[repr(C)]
+struct EgressFormatV2 {
+    egress_param_ptr: u64,
+    egress_param_size: u32,
+    number_of_eps: u32,
+}
+
+/// `struct rmnet_ioctl_extended_s_v2`: what the ioctl itself carries.
+#[repr(C)]
+struct ExtendedV2 {
+    ioctl_ptr: u64,
+    ioctl_data_size: u32,
+    extended_v2_ioctl_type: u32,
+}
+
+/// What the driver answers about a pipe it was asked to set up.
+pub const PIPE_SUCCESS: u32 = 0;
+pub const PIPE_FAILURE: u32 = 1;
+pub const PIPE_EXISTS: u32 = 2;
+
+/// Set the uplink's pipe up through the V2 request, and answer what the driver
+/// says of it.
+///
+/// The older request is the one this module used to send, and the driver has a
+/// path where it answers without setting anything up: on a platform it reports
+/// as APQ, `handle3_egress_format` returns before the pipe is made
+/// (`rmnet_ipa.c:1881-1888`). Nothing says so in the answer — it is a plain
+/// success — and what it leaves behind is a link that hands packets to an
+/// endpoint that was never configured, which the driver logs as `pipe 2 not
+/// valid`. The V2 request has no such branch: it goes straight to
+/// `ipa3_setup_apps_wan_prod_pipes`, and it answers with the pipe's own status,
+/// which is the reading this returns.
+pub fn ipa_egress_v2(link: &str) -> Result<u32> {
+    let mut params = [EgressParam {
+        egress_ep_type: 0,
+        pipe_setup_status: PIPE_FAILURE,
+        cs_offload_en: 1,
+        aggr_en: 1,
+        // The V2 request is the one that decides the event ring's interrupt
+        // moderation for this pipe: `ipa_dp.c:6905-6915` takes both numbers
+        // straight out of this struct when the request came in that way, and
+        // skips the driver's own defaults. A count of zero is a ring that
+        // never raises the completion interrupt, which is a link that submits
+        // packets and never hears that any of them went. These are the
+        // driver's own defaults (`ipa_dp.c:83-84`).
+        int_modt: 16,
+        int_modc: 20,
+        ..EgressParam::default()
+    }];
+    let mut format = EgressFormatV2 {
+        egress_param_ptr: params.as_mut_ptr() as usize as u64,
+        egress_param_size: std::mem::size_of::<EgressParam>() as u32,
+        number_of_eps: params.len() as u32,
+    };
+    let mut asked = ExtendedV2 {
+        ioctl_ptr: std::ptr::addr_of_mut!(format) as usize as u64,
+        ioctl_data_size: std::mem::size_of::<EgressFormatV2>() as u32,
+        extended_v2_ioctl_type: EGRESS_FORMAT_V2,
+    };
+    let mut refused = Vec::new();
+    for via in [Via::Device, Via::Socket] {
+        let fd = match via.open() {
+            Ok(fd) => fd,
+            Err(e) => {
+                refused.push(format!("{} ({e})", via.named()));
+                continue;
+            }
+        };
+        let mut request = ifreq(link)?;
+        request.ifr_ifru.ifru_data = std::ptr::addr_of_mut!(asked).cast();
+        // SAFETY: the request names a link the kernel knows, its data is the
+        // V2 message, and both live until the call returns.
+        let answered = unsafe { libc::ioctl(fd.as_raw_fd(), IPA_IOCTL_V2 as _, &mut request as *mut libc::ifreq) };
+        if answered == 0 {
+            return Ok(params[0].pipe_setup_status);
+        }
+        let error = std::io::Error::last_os_error();
+        refused.push(format!("{} ({error})", via.named()));
+    }
+    bail!("the IPA driver took no egress V2 request on any of {}", refused.join("; "))
 }
 
 /// Where a data-path request can be sent on this kernel.
@@ -810,8 +928,15 @@ fn new_link(name: &str, under: u32, mux: u16) -> Vec<u8> {
     body.extend_from_slice(&attribute(IFLA_LINK, &under.to_ne_bytes()));
     body.extend_from_slice(&attribute(IFLA_IFNAME, &named(name)));
     // The link's own data: the mux the modem's data-path bind names, which is
-    // a two-byte number in the header the kernel reads it by.
-    let data = attribute(IFLA_RMNET_MUX_ID, &mux.to_ne_bytes());
+    // a two-byte number in the header the kernel reads it by, and the two
+    // format bits the link is to run with. The flags go as `struct
+    // ifla_rmnet_flags`, a word of bits and a word of mask: the mask says which
+    // bits this request decides, and the kernel keeps its default for the rest.
+    let mut data = attribute(IFLA_RMNET_MUX_ID, &mux.to_ne_bytes());
+    let mut bits = [0u8; 8];
+    bits[..4].copy_from_slice(&RMNET_FLAGS.to_ne_bytes());
+    bits[4..].copy_from_slice(&RMNET_FLAGS.to_ne_bytes());
+    data.extend_from_slice(&attribute(IFLA_RMNET_FLAGS, &bits));
     // The kind of link it is, and that data under it.
     let mut info = attribute(IFLA_INFO_KIND, &named("rmnet"));
     info.extend_from_slice(&attribute(IFLA_INFO_DATA | NLA_F_NESTED, &data));
@@ -1016,11 +1141,12 @@ fn errno(errno: i32) -> &'static str {
 /// filter rules, and a run that reads it whole would be answered by a line the
 /// run before had written. The mark is what makes the reading this run's own.
 pub fn log_mark() -> usize {
-    // SYSLOG_ACTION_SIZE_BUFFER is 10, and it answers the length of the whole
-    // buffer without reading it.
-    // SAFETY: the call names no buffer and only measures one.
-    let len = unsafe { libc::klogctl(10, std::ptr::null_mut(), 0) };
-    usize::try_from(len).unwrap_or(0)
+    // The mark is how much the log holds now, which is the length of what a
+    // whole-log read answers. It is not SYSLOG_ACTION_SIZE_BUFFER: that one is
+    // the size of the buffer, several times what is in it, and a mark taken
+    // from it sits past the end of every read, so everything asked afterwards
+    // was answered "not there" whether it was there or not.
+    read_log().len()
 }
 
 /// Whether the kernel log has written `needle` since `mark`.
@@ -1111,14 +1237,17 @@ mod tests {
                 // IFLA_IFNAME is 3: the name it is made under, with its NUL.
                 0x12, 0x00, 0x03, 0x00, b'r', b'm', b'n', b'e', b't', b'_', b's', b'k', b'y', b'w', b'a', b'r', b'd', 0x00, 0x00, 0x00,
                 // IFLA_LINKINFO is 18, nested: the kind and the kind's data.
-                0x1c, 0x00, 0x12, 0x80,
+                0x28, 0x00, 0x12, 0x80,
                 // IFLA_INFO_KIND is 1.
                 0x0a, 0x00, 0x01, 0x00, b'r', b'm', b'n', b'e', b't', 0x00, 0x00, 0x00,
-                // IFLA_INFO_DATA is 2, nested: the mux and nothing else, since
-                // the flags are left to the kernel's own default.
-                0x0c, 0x00, 0x02, 0x80,
+                // IFLA_INFO_DATA is 2, nested: the mux, and the two format bits
+                // this link asks for as `struct ifla_rmnet_flags`.
+                0x18, 0x00, 0x02, 0x80,
                 // IFLA_RMNET_MUX_ID is 1.
                 0x06, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
+                // IFLA_RMNET_FLAGS is 2: a word of bits and a word of mask,
+                // `INGRESS_DEAGGREGATION` (1) and `INGRESS_MAP_CKSUMV5` (0x10).
+                0x0c, 0x00, 0x02, 0x00, 0x11, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00,
             ]
             .as_slice(),
             "the message the kernel is sent for the link"
@@ -1135,8 +1264,8 @@ mod tests {
         // data under `IFLA_LINKINFO`, and the mux under `IFLA_INFO_DATA`, each
         // nested header as the wire carries it.
         let body = new_link("rmnet_skyward", 7, 1);
-        assert_eq!(&body[44..48], [0x1c, 0x00, 0x12, 0x80], "IFLA_LINKINFO is 18, nested");
-        assert_eq!(&body[60..64], [0x0c, 0x00, 0x02, 0x80], "IFLA_INFO_DATA is 2, nested");
+        assert_eq!(&body[44..48], [0x28, 0x00, 0x12, 0x80], "IFLA_LINKINFO is 18, nested");
+        assert_eq!(&body[60..64], [0x18, 0x00, 0x02, 0x80], "IFLA_INFO_DATA is 2, nested");
         // The record's own attributes, by the number the wire carries: the
         // kind is nowhere at this level, so nothing of the message lands on
         // the attribute 2 names there.

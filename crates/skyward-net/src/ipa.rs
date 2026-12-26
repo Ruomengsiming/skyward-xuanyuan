@@ -78,6 +78,10 @@ pub const V6: u32 = 1;
 /// worth trying only once packets are known to arrive.
 const IPA_PASS_TO_ROUTING: u32 = 0;
 
+/// The exception path: the packet goes to the endpoint's own output pipe
+/// rather than to a table, so a rule naming it needs no table at all.
+const IPA_PASS_TO_EXCEPTION: u32 = 3;
+
 /// The driver's own clients, by the numbers it gives them. The names are the
 /// header's, not this module's: a rule is installed on the pipe of one of
 /// them, and which one carries the downlink is the one thing about this file
@@ -90,6 +94,17 @@ pub const APPS_WAN_CONS: u32 = 35;
 /// default pipe the other one would have carried is not made at all.
 pub const APPS_WAN_COAL_CONS: u32 = 95;
 pub const Q6_WAN_PROD: u32 = 52;
+/// The client the uplink's packets leave by, on the modem's side.
+pub const Q6_WAN_CONS: u32 = 53;
+
+/// The routing table this module makes for the uplink.
+///
+/// The kernel makes none: the only table it builds is the downlink's, and the
+/// rules that fill the uplink's belong to IPACM on a phone with its own system
+/// running. A recovery has no IPACM, so the table is made here by naming it —
+/// the driver creates a table the first time a rule names one that is not there
+/// (`ipa_rt.c:1161`, `__ipa_add_rt_tbl` inside `__ipa_add_rt_rule`).
+pub const UL_RT_TABLE: &str = "ipa_dflt_wan_ul_rt";
 
 /// The file the driver lists its registered clients in, one a line, each with
 /// the pipe it was given. It is the only reading that says which ingress pipe
@@ -301,9 +316,41 @@ fn add_catch_all(ipa: &Ipa, dst: u32) -> Result<String> {
             Err(e) => said.push(format!("the {} routing rule was refused ({e:#})", family(ip))),
         }
     }
-    if let Ok(handle) = found {
-        if let Err(e) = ipa.put_hdr(handle) {
-            log(&format!("the header {handle} was not given back: {e:#}"));
+    if let Ok(handle) = found
+        && let Err(e) = ipa.put_hdr(handle)
+    {
+        log(&format!("the header {handle} was not given back: {e:#}"));
+    }
+    Ok(said.join("; "))
+}
+
+/// Fill the uplink's filter table the way the downlink's is filled: a catch-all
+/// on the pipe the uplink leaves by, handing everything to a table of this
+/// module's own, whose rule hands it on to the modem.
+///
+/// The kernel does have a path for this — `handle3_egress_format` installs the
+/// rules the modem sends over QMI, and it is the only caller of
+/// `ipa3_wwan_add_ul_flt_rule_to_ipa` in the whole driver. But that path
+/// returns before reaching them on a platform the driver reports as APQ, and on
+/// this phone the uplink's table is left empty either way, which is what a
+/// call that sends packets and never has one arrive looks like from here.
+///
+/// The rule names the exception path and no table. That is what a working
+/// Android holds on the pipe this phone delivers a call through, and it hands
+/// the packet to the endpoint's own output pipe: the routing table that was
+/// tried before this carried the packet to client 53 by name, and the packets
+/// that went that way were the ones that reached the hardware, came back as a
+/// completion, and were never counted by the modem.
+fn add_uplink_catch_all(ipa: &Ipa) -> Result<String> {
+    let mut said = Vec::new();
+    for ip in [V4, V6] {
+        match ipa.add_flt_action(ip, APPS_WAN_PROD, IPA_PASS_TO_EXCEPTION, 0) {
+            Ok(handle) => said.push(format!(
+                "the {} uplink rule is handle {handle} on client {APPS_WAN_PROD} ({}), sent down the exception path with no table of its own",
+                family(ip),
+                client(APPS_WAN_PROD)
+            )),
+            Err(e) => said.push(format!("the {} uplink rule was refused ({e:#})", family(ip))),
         }
     }
     Ok(said.join("; "))
@@ -360,11 +407,20 @@ impl FltRule {
     /// `rt_tbl_hdl`. Nothing is asked of the packet, so both the attribute
     /// mask and the equation are zero, and nothing is hashed: a rule that
     /// matches everything has no key to be looked up by.
+    #[cfg(test)]
     fn catch_all(rt_tbl_hdl: u32) -> Self {
+        Self::catch_all_with(IPA_PASS_TO_ROUTING, rt_tbl_hdl)
+    }
+
+    /// The same rule with the action chosen: the exception path is 3, and a
+    /// rule that names it hands the packet to the endpoint's own output pipe
+    /// instead of to a table, which is what a working Android holds on the
+    /// pipe this phone delivers a call through.
+    fn catch_all_with(action: u32, rt_tbl_hdl: u32) -> Self {
         Self {
             retain_hdr: 0,
             to_uc: 0,
-            action: IPA_PASS_TO_ROUTING,
+            action,
             rt_tbl_hdl,
             attrib: Attrib { words: [0; 38] },
             eq_attrib: EqAttrib { words: [0; 46] },
@@ -691,7 +747,15 @@ impl Ipa {
     /// a return value of zero behind it. So the status is read, and a rule
     /// with no handle is a rule that is not there.
     pub fn add_flt(&self, ip: u32, ep: u32, rt_tbl_hdl: u32) -> Result<u32> {
-        self.try_add_flt(ip, ep, rt_tbl_hdl)
+        self.try_add_flt(ip, ep, IPA_PASS_TO_ROUTING, rt_tbl_hdl)
+            .map_err(|refused| anyhow!("the {} rule for pipe {ep} {}", family(ip), refused.said))
+    }
+
+    /// The same add with the action chosen rather than fixed to routing: the
+    /// exception path needs no table and hands the packet to the endpoint's
+    /// own output pipe.
+    pub fn add_flt_action(&self, ip: u32, ep: u32, action: u32, rt_tbl_hdl: u32) -> Result<u32> {
+        self.try_add_flt(ip, ep, action, rt_tbl_hdl)
             .map_err(|refused| anyhow!("the {} rule for pipe {ep} {}", family(ip), refused.said))
     }
 
@@ -703,7 +767,7 @@ impl Ipa {
     /// table says `errno=22` rather than only the name the kernel gives it,
     /// and a refusal the driver read and answered about carries no errno at
     /// all — which is said as it is rather than as a zero.
-    fn try_add_flt(&self, ip: u32, ep: u32, rt_tbl_hdl: u32) -> std::result::Result<u32, Refused> {
+    fn try_add_flt(&self, ip: u32, ep: u32, action: u32, rt_tbl_hdl: u32) -> std::result::Result<u32, Refused> {
         let mut asked = AddFltRule {
             commit: 1,
             ip,
@@ -711,7 +775,7 @@ impl Ipa {
             global: 0,
             num_rules: 1,
             rules: [FltRuleAdd {
-                rule: FltRule::catch_all(rt_tbl_hdl),
+                rule: FltRule::catch_all_with(action, rt_tbl_hdl),
                 at_rear: 1,
                 flt_rule_hdl: 0,
                 status: 0,
@@ -1196,6 +1260,26 @@ pub fn install(named: Option<u32>) -> Result<String> {
             log(&format!("the {} lookup of {hdl} was not given back: {e:#}", family(ip)));
         }
     }
+    // The uplink's table is the other one nothing fills on a recovery: the
+    // modem's own rules are installed only from the egress request, and that
+    // request does not reach the code that installs them here. So the
+    // catch-all that sends the uplink on to the modem is this run's own, the
+    // same way the downlink's is.
+    let uplink = if std::env::var("SKYWARD_IPA_NO_UL").is_ok() {
+        log("uplink: the run asked for no rules of its own, so the table is left as the driver left it");
+        String::from("skipped, as the run asked")
+    } else {
+        match add_uplink_catch_all(&ipa) {
+            Ok(said) => {
+                log(&format!("uplink: {said}"));
+                said
+            }
+            Err(e) => {
+                log(&format!("uplink: no catch-all of this run's own ({e:#})"));
+                format!("no uplink catch-all ({e:#})")
+            }
+        }
+    };
     // The same dump again, so that the two in the log are what says whether
     // anything but this run's own rules moved.
     snapshot("after the rules");
@@ -1221,7 +1305,7 @@ pub fn install(named: Option<u32>) -> Result<String> {
         client(ep)
     ));
     Ok(format!(
-        "{WAN_RT_TABLE} is {v4} for v4 and {v6} for v6; {in_hw}; on the pipe of client {ep} ({}) the v4 rule is {} and the v6 rule is {}; {before}",
+        "{WAN_RT_TABLE} is {v4} for v4 and {v6} for v6; {in_hw}; on the pipe of client {ep} ({}) the v4 rule is {} and the v6 rule is {}; uplink: {uplink}; {before}",
         client(ep),
         placed[0],
         placed[1]
@@ -1299,7 +1383,7 @@ pub fn probe_rules() -> Result<String> {
     let mut taken_back = 0usize;
     let mut left: Vec<(u32, i32, u32, String)> = Vec::new();
     for (client, pipe) in &found {
-        let answer = match ipa.try_add_flt(V4, *client, v4) {
+        let answer = match ipa.try_add_flt(V4, *client, IPA_PASS_TO_ROUTING, v4) {
             Ok(handle) => {
                 took += 1;
                 let after = filter_reading();

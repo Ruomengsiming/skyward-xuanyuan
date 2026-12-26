@@ -32,6 +32,21 @@ const REMOTEPROC: &str = "/sys/class/remoteproc";
 /// the IPA's own firmware out of the search, which resets the whole phone —
 /// and written only as the fallback for a modem that will not start.
 const LOADER_PATH: &str = "/sys/module/firmware_class/parameters/path";
+/// A folder this run builds that holds both sets of images the loader may be
+/// asked for later: the modem's own (`modem.mdt`, `modem.b*`, read from
+/// `modemfirmware_a`) and the IPA's (`ipa_fws.*`, read from `modem_a`).
+///
+/// The loader's switch can only name one folder, and the two sets live on two
+/// partitions, so neither partition's folder will do for both. The switch used
+/// to be left naming `/odm/firmware/o8` — which holds neither — and put back
+/// there once the modem ran. That is what turned a modem crash into a phone
+/// reset: the modem asserts (its own `rtsar_framework` license check), the
+/// kernel's remoteproc recovery asks the loader for `modem.mdt` again, the
+/// switch points at a folder without it, `request_firmware` answers -2, and
+/// `qcom_check_ssr_status` panics: `Panicking, remoteproc 4080000.remoteproc-mss
+/// failed to recover!`. With the switch left on a folder that holds both, the
+/// same crash makes the modem restart instead of taking the phone down.
+const STAGED_FIRMWARE: &str = "/tmp/skyward-fw";
 /// Where the phone's own table mounts the modem partition, which is where the
 /// subsystems that are not the modem's are read from: `ipa_fws.mdt` and the
 /// DSPs' images are there, and the recovery's own init has mounted it before
@@ -198,14 +213,19 @@ const CLOSE_PORT: u16 = 0x0021;
 /// `RMNET_IOCTL_SET_EGRESS_DATA_FORMAT` takes the uplink one and
 /// `RMNET_IOCTL_SET_INGRESS_DATA_FORMAT` the downlink one.
 ///
-/// The downlink one deliberately leaves `AGG_DATA` (1 << 5) clear. That bit is
-/// what tells the driver to stop deaggregating in the IPA and hand the
-/// aggregated packets up instead, while the link this build makes asks for
-/// `RMNET_FLAGS_INGRESS_DEAGGREGATION`: the two together leave nobody to take
-/// the aggregation apart, and a downlink that arrives that way is dropped with
-/// nothing counted on the link.
-const EGRESS_FORMATS: u32 = 0x1e;
-const INGRESS_FORMATS: u32 = 0x1e;
+/// The downlink one sets `AGG_DATA` (1 << 5) on purpose. Without it the driver
+/// keeps the downlink for itself: it deaggregates in the IPA and hands each
+/// packet up behind a 32-byte packet status header it parses first. The header
+/// this hardware actually writes is not that one — the first frame of a call
+/// was captured leaving eight bytes `01 00 10 07 08 00 0E 00` at the head of
+/// the buffer, which the driver read as opcode 1, length 8, and then stepped
+/// 32 bytes per iteration until `skb_pull` ran off the end of the linear part
+/// and the kernel panicked. With `AGG_DATA` set the driver calls
+/// `ipa3_disable_apps_wan_cons_deaggr()`, which turns the status header off and
+/// makes the receive handler pass the raw aggregated buffer up; the link this
+/// build makes already asks for `RMNET_FLAGS_INGRESS_DEAGGREGATION`, so the
+/// deaggregation then happens in rmnet, where it belongs.
+const INGRESS_FORMATS: u32 = 0x3e;
 const MAX_DATAGRAMS: u32 = 32;
 const MAX_SIZE: u32 = 16384;
 /// The link the call's packets are carried on. It is made for this run and
@@ -585,12 +605,12 @@ fn bring_up(modem: &Modem) -> Result<Services> {
     // seconds later.
     step("storage", || start_program(&modem.storage, &modem.libraries))?;
     step("tftp", || start_program(&modem.tftp, &modem.libraries))?;
-    // Read here and left as it is found, which is the whole of this step: the
-    // loader's switch also finds the IPA's own firmware, and a switch moved
-    // away from that folder is what resets the whole phone. Only a modem that
-    // does not start below is retried with it moved, and that move is undone
-    // the moment the modem runs.
-    step("firmware-path", || loader_state(modem))?;
+    // The switch is moved here, and stays where it is put for the rest of the
+    // boot: it names a folder this run builds that holds the modem's images
+    // and the IPA's alike. It used to be left alone and put back after the
+    // modem ran, which is what made a modem crash a panic — see
+    // [`STAGED_FIRMWARE`].
+    step("firmware-path", || stage_firmware(modem))?;
     let loader_was = loader_path().ok();
     // How the modem was started: with the loader's switch untouched, or, when
     // that failed, with the switch pointed at the modem's own images and put
@@ -1007,37 +1027,50 @@ fn session(pid: u32) -> Option<u32> {
     stat[stat.rfind(')')? + 1..].split_whitespace().nth(3)?.parse().ok()
 }
 
-/// What the kernel's firmware loader is pointed at, read and left as it is
-/// found.
-///
-/// The switch is not this program's to move. The recovery's own loader reads
-/// images from `/apex/com.xiaomi.wifi/etc/`, `/etc/firmware/`,
-/// `/odm/firmware/`, `/vendor/firmware/` and `/firmware/image/`, and the IPA's
-/// firmware — `ipa_fws.mdt`, without which the IPA driver never starts its MHI
-/// — is on the vendor partition and not on the modem's. A switch pointed at
-/// the modem's images therefore takes `ipa_fws.mdt` out of the search, and
-/// this kernel answers an MHI that does not start by resetting the whole
-/// phone: `subsys-restart: Resetting the SoC wlan crashed`, and the PON log
-/// says `PS_HOLD`. So it is read here, said, and left alone, and the modem
-/// still finds its own firmware through the folder [`mount_firmware`] mounts,
-/// which the loader's default search covers.
-fn loader_state(modem: &Modem) -> Result<String> {
-    let images = Path::new(&modem.firmware_mount).join(&modem.firmware_path);
-    let named = match loader_path() {
-        Ok(named) => named,
-        Err(e) => return Ok(format!("{LOADER_PATH} cannot be read ({e:#}), and is left alone")),
-    };
-    let said = if named.is_empty() { String::from("no folder, the kernel's own default") } else { named };
-    Ok(format!(
-        "{LOADER_PATH} names {said}, and is left alone, so that IPA's own firmware is found; the modem's images are read from {}",
-        images.display()
-    ))
-}
-
 /// What that switch holds now, without the newline the switch keeps at the
 /// end of it: empty is the kernel's own default.
 fn loader_path() -> Result<String> {
     std::fs::read_to_string(LOADER_PATH).map(|text| text.trim().to_string()).with_context(|| format!("read {LOADER_PATH}"))
+}
+
+/// Build the one folder the loader's switch is left naming for the rest of
+/// this boot: a link to every image in the modem's folder and every image in
+/// the other subsystems' folder, then the switch pointed at it.
+///
+/// The switch is left there on purpose, not put back. The kernel asks the
+/// loader for `modem.mdt` again whenever the modem asserts and its subsystem is
+/// recovered, and for `ipa_fws.mdt` when the IPA driver probes; a switch that
+/// names a folder holding neither makes the first of those a panic.
+fn stage_firmware(modem: &Modem) -> Result<String> {
+    let modem_images = Path::new(&modem.firmware_mount).join(&modem.firmware_path);
+    let vendor_images = Path::new(VENDOR_FIRMWARE).join("image");
+    let farm = Path::new(STAGED_FIRMWARE);
+    if farm.exists() {
+        std::fs::remove_dir_all(farm).with_context(|| format!("clear {}", farm.display()))?;
+    }
+    std::fs::create_dir_all(farm).with_context(|| format!("make {}", farm.display()))?;
+    let mut linked = 0usize;
+    for images in [&modem_images, &vendor_images] {
+        let entries = std::fs::read_dir(images).with_context(|| format!("read {}", images.display()))?;
+        for entry in entries {
+            let entry = entry.with_context(|| format!("read an entry of {}", images.display()))?;
+            let link = farm.join(entry.file_name());
+            if link.exists() {
+                continue;
+            }
+            std::os::unix::fs::symlink(entry.path(), &link)
+                .with_context(|| format!("link {} at {}", entry.path().display(), link.display()))?;
+            linked += 1;
+        }
+    }
+    ensure!(linked > 0, "{} and {} hold nothing to link", modem_images.display(), vendor_images.display());
+    let wanted = farm.to_str().with_context(|| format!("{} is not a path a switch can hold", farm.display()))?;
+    std::fs::write(LOADER_PATH, wanted).with_context(|| format!("write {wanted} to {LOADER_PATH}"))?;
+    Ok(format!(
+        "{LOADER_PATH} names {wanted} and is left there: {linked} images linked from {} and {}, so the modem's own firmware is found again when its subsystem is recovered and the IPA's is found when its driver probes",
+        modem_images.display(),
+        vendor_images.display()
+    ))
 }
 
 /// Point the kernel's firmware loader at the modem's own images, as the
@@ -2566,6 +2599,47 @@ fn online(services: &Services) -> Result<String> {
     }
 }
 
+/// How many looks without a radio the wait goes on before the modem's mode is
+/// cycled to start its network selection again.
+const FORCE_ONLINE_AFTER: u32 = 10;
+
+/// Take the modem down to low power and back online, whatever mode it says it
+/// is in.
+///
+/// Asking a modem that already reports `online` to be online again is a no-op:
+/// the reply is a plain success and the network selection never starts, which
+/// is exactly the state a modem that booted into this recovery with no radio
+/// sits in — `registration=not registered packet=detached radio=none` for as
+/// long as the wait lasts, `rf=online` all the while. Only leaving the online
+/// mode and coming back to it restarts the search, so this does both: low
+/// power, a moment to settle, then online.
+fn force_online(services: &Services) -> Result<String> {
+    let dms = services.endpoint(service::DMS)?;
+    let mut c = services.client();
+    let mut set = |mode: u8, what: &str| -> Result<u32> {
+        let mut body = Vec::new();
+        tlv(&mut body, 0x01, &[mode]);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match sent(&mut c, dms, 0x002e, &body, REPLY) {
+                Ok(reply) if said(&reply) == qmi::Outcome::Done => return Ok(attempt),
+                Ok(reply) if said(&reply) == qmi::Outcome::Refused(Some(NOT_READY)) && attempt < 5 => {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                Ok(reply) => return Err(refused(what, &reply)),
+                Err(e) => return Err(e).context(what.to_string()),
+            }
+        }
+    };
+    set(0x01, "DMS SetOperatingMode(low power)")?;
+    std::thread::sleep(Duration::from_secs(2));
+    let attempt = set(0x00, "DMS SetOperatingMode(online)")?;
+    Ok(format!(
+        "the modem was taken to low power and back online (after {attempt}), so its network selection starts again"
+    ))
+}
+
 /// Name the card the call is for.
 ///
 /// A phone with two cards has two subscriptions, and both the APN and the
@@ -2607,6 +2681,7 @@ fn bind(services: &Services, subscription: u32) -> Result<String> {
 fn registration(services: &mut Services, modem: &Modem, budget: Duration) -> Result<String> {
     let at = instance(&modem.remoteproc).ok();
     let mut wait = Waiting::new(budget, subsystem_state(at.as_deref()));
+    let mut forced = false;
     loop {
         wait.looked += 1;
         // The subsystem's own state is read before anything is asked of the
@@ -2652,6 +2727,18 @@ fn registration(services: &mut Services, modem: &Modem, budget: Duration) -> Res
             operating_mode(services),
             card_line(services)
         ));
+        // A modem that says it is online and still has no radio is one whose
+        // network selection stopped while it was left online: the mode it
+        // reports is the very one that makes `online` skip the call that would
+        // restart the search. So once the wait has gone on without a radio,
+        // the mode is set again rather than only asked for.
+        if !forced && wait.looked == FORCE_ONLINE_AFTER {
+            forced = true;
+            match force_online(services) {
+                Ok(said) => told(&format!("registration: {said}")),
+                Err(e) => told(&format!("registration: setting the mode again failed: {e:#}")),
+            }
+        }
         if Instant::now() >= wait.until {
             let seen = format!("{} looks, {} restarts after SSR", wait.looked, wait.restarts);
             return Err(anyhow!(
@@ -3644,11 +3731,17 @@ fn programme(ipa: &str) -> Result<String> {
     // link without it gets an ingress pipe with no coalescing at all, and one
     // the driver never names to the modem, so it is turned on before the pipe
     // is asked for, and a refusal of it does not stop the dial.
-    match rmnet::enable_rx_gro_hw(ipa) {
-        Ok(said) => logged(&format!("rx-gro-hw: {said}")),
-        Err(e) => logged(&format!(
-            "rx-gro-hw: could not be turned on ({e:#}), so the ingress pipe is set up without coalescing"
-        )),
+    if std::env::var("SKYWARD_IPA_NO_GRO_HW").is_ok() {
+        logged(
+            "rx-gro-hw: the run asked for it to be left off, so the ingress pipe is the plain consumer one and not the coalescing one",
+        );
+    } else {
+        match rmnet::enable_rx_gro_hw(ipa) {
+            Ok(said) => logged(&format!("rx-gro-hw: {said}")),
+            Err(e) => logged(&format!(
+                "rx-gro-hw: could not be turned on ({e:#}), so the ingress pipe is set up without coalescing"
+            )),
+        }
     }
     let formats = rmnet::ipa(ipa, [rmnet::IPA_FORMATS, INGRESS_FORMATS, MAX_SIZE, MAX_DATAGRAMS, 0, 0])?;
     logged(&format!("request {} answered {:#x}{}", rmnet::IPA_FORMATS, formats.words[1], held(&formats)));
@@ -3688,22 +3781,34 @@ fn programme(ipa: &str) -> Result<String> {
         if held_rules { "held" } else { "did not hold" },
         if held_rules { "sent with them in hand" } else { "sent anyway, and the uplink is not expected to carry" }
     ));
-    // The egress format is the last of the four because it is the only request
-    // that puts those rules into the hardware.
-    let aggregation = rmnet::ipa(ipa, [rmnet::IPA_AGGREGATION, EGRESS_FORMATS, 0, 0, 0, 0])?;
+    // The egress format is the last of the four, and it goes out as a V2
+    // request. The older one is answered without the pipe being made on a
+    // platform the driver reports as APQ, and the answer says nothing of it:
+    // what that leaves behind is a link handing packets to an endpoint that was
+    // never configured, which the driver logs as "pipe 2 not valid" and which
+    // reads from here as a call that sends and never has a packet arrive.
+    let pipe = rmnet::ipa_egress_v2(ipa)?;
     logged(&format!(
-        "request {} answered {:#x}{}",
+        "request {} is sent as a v2 request, and the driver says the uplink's pipe is {}",
         rmnet::IPA_AGGREGATION,
-        aggregation.words[1],
-        held(&aggregation)
+        match pipe {
+            rmnet::PIPE_SUCCESS => String::from("set up"),
+            rmnet::PIPE_EXISTS => String::from("already there"),
+            rmnet::PIPE_FAILURE => String::from("not set up"),
+            other => format!("in a state this does not know ({other})"),
+        }
     ));
     Ok(format!(
-        "formats {:#x}{}, mux {} is registered on {LINK}, and aggregation {:#x}{}",
+        "formats {:#x}{}, mux {} is registered on {LINK}, and the uplink's pipe is {} ({pipe})",
         formats.words[1],
         held(&formats),
         registered.words[1],
-        aggregation.words[1],
-        held(&aggregation)
+        match pipe {
+            rmnet::PIPE_SUCCESS => "set up",
+            rmnet::PIPE_EXISTS => "already there",
+            rmnet::PIPE_FAILURE => "not set up",
+            _ => "in an unknown state",
+        }
     ))
 }
 
