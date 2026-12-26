@@ -4699,7 +4699,8 @@ fn network_read(services: &Services) -> Serving {
     }
     if let Ok(reply) = sent(&mut c, nas, 0x0020, &[], REPLY)
         && said(&reply) == qmi::Outcome::Done
-        && let Some(dbm) = field(qmi::body(&reply), 0x01).and_then(|info| info.get(2).copied()).map(|dbm| i32::from(dbm as i8))
+        && let Some(dbm) = field(qmi::body(&reply), 0x01)
+            .and_then(|info| info.iter().take(4).map(|b| i32::from(*b as i8)).find(|d| (-150..=-30).contains(d)))
     {
         serving.dbm = Some(dbm);
         serving.bars = Some(bars_of(dbm));
@@ -4742,7 +4743,15 @@ fn plmn_of(plmn: &[u8]) -> String {
             digits.push(char::from(b'0' + nibble));
         }
     }
-    if digits.len() == 5 || digits.len() == 6 { digits } else { String::new() }
+    if digits.len() != 5 && digits.len() != 6 {
+        return String::new();
+    }
+    // A modem that has no network to name answers with zeros; MCC 000 is not a
+    // country, so that is no PLMN either.
+    if digits.bytes().all(|digit| digit == b'0') {
+        return String::new();
+    }
+    digits
 }
 
 /// The signal in four bars, out of the dBm the modem gave: the thresholds the
