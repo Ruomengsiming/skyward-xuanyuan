@@ -183,4 +183,31 @@ mod tests {
         app.key(Key::Back, 0);
         assert_eq!(tap(&mut app, &f, &i, Action::Open(Screen::Update)), vec![Effect::ReadUpdate, Effect::CheckUpdate], "a failed check is tried again");
     }
+
+    /// A data call up on slot 1, with the card it rides on.
+    fn call_up() -> Cellular {
+        let card = CardView { slot: 1, subscription: 1, state: "ready".into(), retries: Some(3), bars: Some(3), ..CardView::default() };
+        let view = Snapshot { available: true, enabled: true, connected: true, state: "connected".into(), cards: vec![card], active_slot: Some(1), ..Snapshot::default() };
+        Cellular::from_view(&view)
+    }
+
+    #[test]
+    fn the_update_page_asks_the_server_over_a_data_call_with_the_wlan_off() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Advanced, W, H, PPD);
+        app.state.update_server = true;
+        app.state.wlan = Some(Wlan::default());
+        app.set_cellular(Some(call_up()));
+        assert_eq!(tap(&mut app, &f, &i, Action::Open(Screen::Update)), vec![Effect::ReadUpdate, Effect::CheckUpdate], "a data call is a network of its own");
+        assert_eq!(app.state.check, Check::Asking);
+        // A call asked for but held back by the card's PIN carries nothing, so
+        // asking waits for the WLAN page as it always did.
+        app.update_checked(Err(Unanswered::Failed("update.miui.com did not answer".into())), Have::Nothing);
+        app.key(Key::Back, 0);
+        let held = Cellular { connected: false, state: String::from("pin_required"), ..call_up() };
+        app.set_cellular(Some(held));
+        assert_eq!(tap(&mut app, &f, &i, Action::Open(Screen::Update)), vec![Effect::ReadUpdate], "nothing is asked while no call is up");
+        assert!(tap(&mut app, &f, &i, Action::CheckUpdate).is_empty());
+        assert_eq!(app.screen(), Screen::Wlan, "asking takes a network, which the WLAN page joins");
+    }
 }

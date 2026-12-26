@@ -33,13 +33,14 @@ use skyward_net::download::{self, Failure};
 use skyward_net::http::Servers;
 use skyward_net::release::{Installed, Release, Unanswered};
 use skyward_net::saved::SavedNetworks;
+use skyward_net::sntp::{self, Sought};
 use skyward_net::wlan::{Power as WlanPower, Stage as Joining, Wlan};
 use skyward_sys::sleep::{Sleeper, Slept};
 use skyward_sys::uevent;
 use skyward_systems::Who;
 use skyward_ui::app::{
     App, Asked, BackupAt, BackupEnd, BackupEntry, BackupRefusal, CardView, Cellular, ClashChoice, Data, DownloadEnd, Effect, EraseStop,
-    FileKind, FileOp, FileRow, FileTask, FolderRefused, FsAction, FsRow, Have, Held, ItemEnd, ItemState, JobEnd, Keep, Keys, LeftOut,
+    FileKind, FileOp, FileRow, FileTask, Flow, FolderRefused, FsAction, FsRow, Have, Held, ItemEnd, ItemState, JobEnd, Keep, Keys, LeftOut,
     LeftOutWhy, Log, LogSources, Missing, MountFailure, NotUnlocked, Part, PartKind, PartStop, PinNeeded, Place, RenameRefused, Screen,
     Shot, SkywardEnd, SkywardStage, Snapshot, Target, Touch, UsbDrive, UsbLink, Wipe, DATA_OPENING, DATA_PARTITION, DOWNLOADS,
     INSTALL_UNFINISHED, USB_DRIVE,
@@ -54,7 +55,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long init may take to hand the USB port to another function: the
@@ -1189,6 +1190,76 @@ const SCAN_EVERY: Duration = Duration::from_secs(10);
 /// both of which are cheap to read, so the pages follow a dial as it goes.
 const CELL_EVERY: Duration = Duration::from_secs(1);
 
+/// What the kernel counted on a call's interface when it was last read, and
+/// which interface it was.
+struct Counted {
+    interface: String,
+    rx: u64,
+    tx: u64,
+    /// When they were read, so that what went between two readings is a rate
+    /// over the time that passed, as the WLAN's own counting is, rather than
+    /// over the second hoped for: a tick that came late would otherwise count
+    /// its bytes twice over.
+    at: Instant,
+}
+
+/// How mobile data's bytes went between two readings of the counters the
+/// kernel keeps for its interface, and the reading kept for the next one. A
+/// rise is what says bytes went that way since the reading before, and how far
+/// it rose, over the time that passed, is how many went each second, which is
+/// the throughput the status bar writes; a first reading, of a call that has
+/// just come up or of an interface another has taken the place of, says
+/// nothing, and one that cannot be taken leaves the counters to be read
+/// afresh.
+fn counted(interface: Option<&str>, kept: &mut Option<Counted>) -> Flow {
+    let Some(interface) = interface.filter(|name| !name.is_empty()) else {
+        *kept = None;
+        return Flow::default();
+    };
+    let stats = Path::new("/sys/class/net").join(interface).join("statistics");
+    let read = |name: &str| -> Option<u64> {
+        let path = stats.join(name);
+        fs::read_to_string(path).ok()?.trim().parse().ok()
+    };
+    let (Some(rx), Some(tx)) = (read("rx_bytes"), read("tx_bytes")) else {
+        *kept = None;
+        return Flow::default();
+    };
+    let now = Instant::now();
+    let flow = match kept.as_ref().filter(|before| before.interface == interface) {
+        Some(before) => {
+            let secs = now.duration_since(before.at).as_secs_f64();
+            let rate = |total: u64, was: u64| (total.saturating_sub(was) as f64 / secs).round() as u64;
+            Flow { receiving: rx > before.rx, sending: tx > before.tx, rx: rate(rx, before.rx), tx: rate(tx, before.tx) }
+        }
+        None => Flow::default(),
+    };
+    *kept = Some(Counted { interface: interface.to_string(), rx, tx, at: now });
+    flow
+}
+
+/// Ask the time of the servers on the internet over the data call, their
+/// names looked up in `dns`, and set the system clock to it: the note saying
+/// what the clock stands at, or why it was not set. A clock that already
+/// stands at the time the network gave, or past it, is left as it stands: this
+/// ask may cross the WLAN's own, and a clock set back would break the
+/// certificates that stood good.
+fn asked_time(dns: &[std::net::Ipv4Addr]) -> Result<String> {
+    let time = sntp::query(dns).context("ask the time over the data call")?;
+    let now = time.now();
+    let stood = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    if stood >= now {
+        return Ok(format!(
+            "the clock stands at {} ms, past the {} ms {} gave it: it is left as it stands",
+            stood.as_millis(),
+            now.as_millis(),
+            time.server
+        ));
+    }
+    skyward_sys::clock::set(now).context("set the system clock to the time the mobile network gave")?;
+    Ok(format!("clock set to {} ms, as {} at stratum {} gave it; it stood at {} ms", now.as_millis(), time.server, time.stratum, stood.as_millis()))
+}
+
 fn wlan_worker(w: &Option<wlan::Worker>) -> Result<&wlan::Worker> {
     w.as_ref().context("the phone's WLAN is not brought up")
 }
@@ -1393,6 +1464,19 @@ struct Pages<'a> {
     /// When mobile data was last read of the runtime, which is once a second
     /// while the pages show.
     cellular_at: Instant,
+    /// The kernel's counters of the data call's interface, as last read.
+    cellular_counted: Option<Counted>,
+    /// The data call was up at the last reading: what came up since is what
+    /// the servers are asked the time for.
+    cellular_up: bool,
+    /// The name servers the data call gave, kept in the shared list while the
+    /// call is up and taken out of it when the call goes.
+    cellular_dns: Vec<std::net::Ipv4Addr>,
+    /// Whether the clock has been set from a network since the recovery
+    /// started, and so whether a call found to come up is asked the time.
+    clock_sought: Sought,
+    /// The servers being asked the time over the data call, while they are.
+    clock_ask: Option<mpsc::Receiver<Result<String>>>,
     /// Asking the update server, and downloading the full package.
     checker: Option<updates::Worker>,
     downloader: Option<updates::Worker>,
@@ -1661,6 +1745,11 @@ impl<'a> Pages<'a> {
             named: Vec::new(),
             scanned_at: Instant::now(),
             cellular_at: Instant::now(),
+            cellular_counted: None,
+            cellular_up: false,
+            cellular_dns: Vec::new(),
+            clock_sought: Sought::default(),
+            clock_ask: None,
             checker: None,
             downloader: None,
             skyward_checker: None,
@@ -1873,7 +1962,8 @@ impl<'a> Pages<'a> {
         self.merge_told(now)?;
         self.systems_told(now)?;
         self.wlan_told(now)?;
-        self.cellular_told();
+        self.cellular_told()?;
+        self.clock_told()?;
         self.keep_settings(now)?;
         self.updates_told(now)?;
         self.skyward_told(now)?;
@@ -2509,6 +2599,9 @@ impl Pages<'_> {
                 self.app.set_traffic(t);
             }
             if said.clock_set {
+                // The clock the WLAN's thread set is the clock the data call
+                // has no reason to ask for again.
+                self.clock_sought.set();
                 self.read_clock()?;
             }
         }
@@ -2535,16 +2628,20 @@ impl Pages<'_> {
     /// A phone the configuration names no modem for has none, and its pages
     /// offer none. Nothing here asks the modem anything, so a page that shows
     /// mobile data never waits on it.
-    fn cellular_told(&mut self) {
+    fn cellular_told(&mut self) -> Result<()> {
         if self.cellular_at.elapsed() < CELL_EVERY {
-            return;
+            return Ok(());
         }
         self.cellular_at = Instant::now();
         let view = cellular::view();
         if !view.available {
             self.app.set_cellular(None);
-            return;
+            self.cellular_up = false;
+            self.learn_servers(&[]);
+            self.app.set_cellular_flow(Flow::default());
+            return Ok(());
         }
+        let (up, interface, dns) = (view.connected, view.interface.clone(), view.dns.clone());
         let cards = view
             .cards
             .iter()
@@ -2576,6 +2673,101 @@ impl Pages<'_> {
             pin_needed,
         };
         self.app.set_cellular(Some(Cellular::from_view(&snapshot)));
+        // What has gone over the data call's interface, which the runtime
+        // names: read here, from the kernel's own count, so that the status
+        // bar can say which way the bytes go, and how fast, without the modem
+        // having to report it.
+        let flow = counted(interface.as_deref(), &mut self.cellular_counted);
+        self.app.set_cellular_flow(flow);
+        // The call's own name servers go into the list the pages' requests look
+        // names up in, which the WLAN's thread fills with its lease's: a phone
+        // whose only link is mobile would otherwise have none to ask.
+        self.learn_servers(&dns);
+        // And the clock, which a phone with no WLAN never has set, and which
+        // every HTTPS request is checked against.
+        self.ask_time(up);
+        Ok(())
+    }
+
+    /// The name servers of the data call, where one is up, in the list the
+    /// pages' requests look names up in: the same servers the DNS file names
+    /// for everything else that asks, and out of the list again when the call
+    /// goes.
+    fn learn_servers(&mut self, dns: &[std::net::Ipv4Addr]) {
+        if self.cellular_dns == dns {
+            return;
+        }
+        {
+            let mut servers = self.servers.lock().expect("the DNS servers are not held by a thread that panicked");
+            let had = &self.cellular_dns;
+            servers.retain(|server| !had.contains(server));
+            for &server in dns {
+                if !servers.contains(&server) {
+                    servers.push(server);
+                }
+            }
+        }
+        self.cellular_dns = dns.to_vec();
+    }
+
+    /// Ask the servers the time where the data call is the only link the phone
+    /// has: the WLAN's own thread asks it when the WLAN is the link that
+    /// reaches the internet, and goes on asking exactly as it did, so this
+    /// asks only while the WLAN is not up, and once for each call that comes
+    /// up. Without it a phone whose only network is mobile starts with a clock
+    /// days after 1970, and every HTTPS request it makes fails the
+    /// certificates checked against it.
+    fn ask_time(&mut self, up: bool) {
+        let came_up = up && !self.cellular_up;
+        self.cellular_up = up;
+        // An ask already out, or a clock the network set, asks for nothing; so
+        // does a WLAN that may ask it itself.
+        if !came_up || self.app.state.wlan_online() || self.clock_ask.is_some() || !self.clock_sought.online() {
+            return;
+        }
+        let dns = self.servers.lock().expect("the DNS servers are not held by a thread that panicked").clone();
+        if dns.is_empty() {
+            // Nothing to ask through yet, and the call may still be coming up:
+            // the servers are asked again at the next call that does. Until
+            // one is, the clock stands where the RTC left it, and the requests
+            // checked against it fail as though the network were down; so the
+            // reason is written out rather than left to them.
+            let _ = skyward_sys::kmsg("the clock was not asked over the data call: no DNS server to ask, as neither the WLAN's lease nor the call reports one");
+            self.clock_sought.failed();
+            return;
+        }
+        // A server that does not answer takes seconds to say so, which the
+        // pages go on drawing through: the ask has a thread of its own.
+        let (tell, said) = mpsc::channel();
+        self.clock_ask = Some(said);
+        std::thread::spawn(move || {
+            let _ = tell.send(asked_time(&dns));
+        });
+    }
+
+    /// What asking the time over the data call said: the clock set to it and
+    /// the status bar told at once, or why it was not, which leaves the
+    /// servers to be asked again when a call next comes up.
+    fn clock_told(&mut self) -> Result<()> {
+        let Some(ask) = &self.clock_ask else { return Ok(()) };
+        let said = match ask.try_recv() {
+            Ok(said) => said,
+            Err(mpsc::TryRecvError::Empty) => return Ok(()),
+            Err(mpsc::TryRecvError::Disconnected) => Err(anyhow!("the thread asking the time ended without saying")),
+        };
+        self.clock_ask = None;
+        match said {
+            Ok(note) => {
+                skyward_sys::kmsg(&note)?;
+                self.clock_sought.set();
+                self.read_clock()?;
+            }
+            Err(e) => {
+                skyward_sys::kmsg(&format!("the clock was not set from the mobile network: {e:#}"))?;
+                self.clock_sought.failed();
+            }
+        }
+        Ok(())
     }
 
     /// Settings changed go into their file a moment after the last change,
@@ -3190,15 +3382,19 @@ impl Pages<'_> {
                 wlan_worker(&self.wlan)?.send(wlan::Command::Join { ssid, name, security, password: password.0, hidden })
             }
             Effect::LeaveWlan => wlan_worker(&self.wlan)?.send(wlan::Command::Leave),
-            // Mobile data's switch asks the runtime for a call on the card that
-            // is ready, on the APN the user last applied, or lets the call it
-            // holds go. What came of it is the pages' to show: a refusal says
-            // why under the switch, and how the run goes comes back with the
-            // next reading.
+            // Mobile data's switch asks the runtime for a call on the card it
+            // goes on, on the APN the user last applied, or lets the call it
+            // holds go. A call the runtime holds or was asked for on another
+            // card is let go first and dialled on the card chosen. What came
+            // of it is the pages' to show: a refusal says why under the
+            // switch, and how the run goes comes back with the next reading.
             Effect::Cellular(on) => {
                 let subscription = self.app.cellular_subscription();
                 let apn = (!self.app.state.apn_set.is_empty()).then(|| self.app.state.apn_set.clone());
+                let cell = self.app.state.cellular.as_ref();
+                let moved = cell.is_some_and(|c| (c.enabled || c.connected) && c.active_slot.is_some_and(|slot| slot != subscription));
                 let answer = match on {
+                    true if moved => cellular::switch_card(subscription, apn),
                     true => cellular::start(subscription, apn),
                     false => cellular::stop(),
                 };

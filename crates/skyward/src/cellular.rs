@@ -365,11 +365,13 @@ fn dialing(
     Ok(())
 }
 
-/// The client that holds a call, and the APN it was dialled on: the call stays
-/// up for as long as this is kept, and goes when it is dropped.
+/// The client that holds a call, the APN it was dialled on, and the name
+/// servers the call was given: the call stays up for as long as this is
+/// kept, and goes when it is dropped.
 struct Held {
     services: Services,
     apn: String,
+    dns: Vec<Ipv4Addr>,
 }
 
 /// Everything [`dialing`] does up to the call being up: the modem brought up,
@@ -502,7 +504,7 @@ fn connect(
     if step("bearer-stats", || bearer_stats(&services)).is_err() {
         told("bearer-stats: the dial carries on without the modem's counters");
     }
-    Ok(Held { services, apn })
+    Ok(Held { services, apn, dns: settings.dns.clone() })
 }
 
 /// Keep the call this run made for as long as the environment asks, so that a
@@ -4172,6 +4174,9 @@ pub struct View {
     /// The address the call was given, and the interface it rides on.
     pub address: Option<String>,
     pub interface: Option<String>,
+    /// The name servers the call was given, as the modem named them: empty
+    /// while no call is up.
+    pub dns: Vec<Ipv4Addr>,
     /// The card waiting for its PIN.
     pub pin_needed: Option<PinNeeded>,
 }
@@ -4189,6 +4194,7 @@ const EMPTY_VIEW: View = View {
     effective_apn: String::new(),
     address: None,
     interface: None,
+    dns: Vec::new(),
     pin_needed: None,
 };
 
@@ -4236,6 +4242,11 @@ pub fn view() -> View {
     view.connected = address.is_some();
     view.interface = interface;
     view.address = address;
+    // A call that is not up names no server: the ones the last one was given
+    // are no use to whoever looks a name up.
+    if !view.connected {
+        view.dns.clear();
+    }
     // With no session on, the link the kernel holds is all there is: a call a
     // run of the CLI left up shows as connected and on, and the call a session
     // let go shows as off once the session has gone.
@@ -4281,6 +4292,7 @@ fn publish(view: &View) {
     held.effective_apn = view.effective_apn.clone();
     held.address = view.address.clone();
     held.interface = view.interface.clone();
+    held.dns = view.dns.clone();
     held.pin_needed = view.pin_needed.clone();
 }
 
@@ -4344,6 +4356,51 @@ pub fn stop() -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// How long the session that held the modem is waited for as it ends, before
+/// the call on another card is given up on.
+const LET_GO: Duration = Duration::from_secs(15);
+/// How often it is looked at meanwhile.
+const LET_GO_POLL: Duration = Duration::from_millis(100);
+
+/// Dial the call on another card: the one the session holds is let go first,
+/// since the modem carries one call at a time, and the card asked for is
+/// dialled once the session that held the modem has ended.
+///
+/// A session takes a moment to let the modem go, which the pages are drawn
+/// through: this works on a thread of its own, and what comes of it shows in
+/// the snapshot [`view`] reads, as everything else the session does.
+pub fn switch_card(subscription: u8, apn: Option<String>) -> Result<()> {
+    ensure!(SLOTS.contains(&subscription), "{subscription} is not a card's slot");
+    let started = std::thread::Builder::new().name(String::from("cellular-switch")).spawn(move || {
+        if let Err(e) = let_go() {
+            told(&format!("the call was not moved to the card in slot {subscription}: {e:#}"));
+            failed(view(), &e);
+            return;
+        }
+        told(&format!("dialling the call on the card in slot {subscription}"));
+        if let Err(e) = start(subscription, apn) {
+            failed(view(), &e);
+        }
+    });
+    match started {
+        Ok(_) => Ok(()),
+        Err(e) => Err(anyhow!("no thread to change the card on: {e}")),
+    }
+}
+
+/// Let the call the session holds go, and wait until the session that held
+/// the modem has ended: one asked for on top of another is refused, and the
+/// link a run of the CLI left is taken away with nothing to wait for.
+fn let_go() -> Result<()> {
+    stop()?;
+    let until = Instant::now() + LET_GO;
+    while RUNNING.load(Ordering::Relaxed) {
+        ensure!(Instant::now() < until, "the session that held the modem has not ended in {} s", LET_GO.as_secs());
+        std::thread::sleep(LET_GO_POLL);
+    }
+    Ok(())
 }
 
 /// Dial the call on another APN: one that is up is dialled again on it, and
@@ -4482,6 +4539,7 @@ fn hold_session(modem: Modem, subscription: u8, apn: Option<String>, rx: Receive
         view.active_slot = Some(slot);
         view.interface = interface;
         view.address = address;
+        view.dns = held.dns.clone();
         view.effective_apn = held.apn.clone();
         view.cards = card_views(&held.services, Some(slot), Some(&network_read(&held.services)));
         publish(&view);
@@ -4523,6 +4581,7 @@ fn hold_session(modem: Modem, subscription: u8, apn: Option<String>, rx: Receive
                 view.state = String::from("failed");
                 view.interface = None;
                 view.address = None;
+                view.dns.clear();
                 publish(&view);
                 tell(String::from("the call's link is gone from the kernel, so the call is not up any more"));
                 return ended_after_failure(view);
@@ -4609,6 +4668,7 @@ fn ended(mut view: View) {
     view.pin_needed = None;
     view.interface = None;
     view.address = None;
+    view.dns.clear();
     publish(&view);
     tell(String::new());
 }
@@ -4628,6 +4688,7 @@ fn failed(mut view: View, error: &anyhow::Error) {
     view.connected = false;
     view.state = String::from("failed");
     view.pin_needed = None;
+    view.dns.clear();
     publish(&view);
     tell(format!("{error:#}"));
 }

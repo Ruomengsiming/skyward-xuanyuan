@@ -23,7 +23,7 @@ use crate::settings::Settings;
 use crate::term::{self, Term, TermKey};
 use crate::texts;
 use crate::theme::Theme;
-use crate::widgets::{self, Bar, Bolt, Cap, Layer, WlanMark};
+use crate::widgets::{self, Bar, Bolt, Cap, CellMark, Layer, WlanMark};
 use skyward_info::DeviceInfo;
 use skyward_install::{Candidate as FlashCandidate, Event, ImageKind, Outcome, Place as FlashPlace, Reflash, Refusal, Stage, Target as FlashTarget};
 use skyward_net::download::{Failure, Progress};
@@ -476,6 +476,11 @@ pub enum Action {
     OpenPin(u8),
     /// Open the page the APN is typed on.
     OpenApn,
+    /// Open the list of cards the data call can go on, over the row that
+    /// names the one it goes on now.
+    ChooseCard,
+    /// Put the data call on the card in this slot, and close the list.
+    PickCard(u8),
     /// Type into this field of the page that adds a network.
     TypeInto(Field),
     /// The field of a page that has one: a finger on its text puts the

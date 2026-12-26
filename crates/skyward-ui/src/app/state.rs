@@ -286,6 +286,15 @@ pub struct State {
     /// of; nothing is kept of it between starts, since the modem is the
     /// phone's to start.
     pub cellular_on: bool,
+    /// The slot whose card the user chose for the data call, kept between
+    /// starts; none until one is chosen, when the card the call was last up
+    /// on is the one it goes on.
+    pub cellular_slot: Option<u8>,
+    /// The list of cards the row that names the one used opens is open.
+    pub cellular_choosing: bool,
+    /// How mobile data's bytes went between the last two readings of its
+    /// interface's counters.
+    pub cellular_flow: Flow,
     /// What the runtime answered a command with, where it would not do it.
     pub cellular_reply: Option<String>,
     /// The PIN typed on the page the card waiting for one is answered on, and
@@ -412,6 +421,9 @@ impl Default for State {
             module_removing: None,
             cellular: None,
             cellular_on: false,
+            cellular_slot: None,
+            cellular_choosing: false,
+            cellular_flow: Flow::default(),
             cellular_reply: None,
             pin_digits: Line::default(),
             pin_slot: 1,
@@ -534,9 +546,20 @@ impl State {
         }
     }
 
-    /// Whether a network is joined and has given an address.
-    pub fn online(&self) -> bool {
+    /// Whether the WLAN is joined and has given an address, which is about
+    /// that link alone: a data call carries nothing it asks about. Every
+    /// page that only needs a network asks [`Self::online`].
+    pub fn wlan_online(&self) -> bool {
         matches!(&self.wlan, Some(Wlan { joined: Some(j), .. }) if matches!(j.stage, Joining::Connected(_)))
+    }
+
+    /// Whether a network that can carry traffic is up: the WLAN joined and
+    /// addressed, or a data call up on the mobile network. Either one serves
+    /// a page that reaches a server, so no page holds one back for want of
+    /// the other; the two are asked apart because the WLAN is also a thing
+    /// in itself, whose pages work with no call at all.
+    pub fn online(&self) -> bool {
+        self.wlan_online() || self.cellular.as_ref().is_some_and(|c| c.connected)
     }
 
     /// The newest system the update server told of.
@@ -593,5 +616,42 @@ impl State {
             Screen::Systems => self.dual_boot,
             _ => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::testing::*;
+
+    /// A data call up, as the runtime read it off the kernel.
+    fn call_up() -> Cellular {
+        Cellular { available: true, enabled: true, connected: true, state: "connected".into(), ..Cellular::default() }
+    }
+
+    #[test]
+    fn a_page_that_reaches_a_server_is_online_over_either_link() {
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        assert!(!app.state.online(), "a phone with neither link up reaches nothing");
+        assert!(!app.state.wlan_online());
+        // The WLAN joined and addressed, which both answer.
+        app.state.wlan = Some(connected("Skyward"));
+        assert!(app.state.online() && app.state.wlan_online());
+        // Wi-Fi off with a data call up: what the WLAN would have carried,
+        // the call carries, and the pages that reach a server go ahead.
+        app.state.wlan = Some(Wlan::default());
+        app.state.cellular = Some(call_up());
+        assert!(app.state.online(), "a data call is a network of its own");
+        assert!(!app.state.wlan_online(), "though it joins no WLAN");
+        // A call asked for but not up, held back by a SIM PIN: nothing goes.
+        app.state.cellular = Some(Cellular { connected: false, state: "pin_required".into(), ..call_up() });
+        assert!(!app.state.online(), "a call the modem has not raised carries nothing");
+        // A WLAN left joined at an earlier start with no address, and no
+        // call: the record of it is not a network.
+        app.state.cellular = None;
+        app.state.wlan = Some(joined("Skyward", Joining::Joining));
+        assert!(!app.state.online() && !app.state.wlan_online(), "a join under way has given no address yet");
+        app.state.wlan = Some(joined("Skyward", Joining::Addressing));
+        assert!(!app.state.online(), "nor has one asking for its address");
     }
 }

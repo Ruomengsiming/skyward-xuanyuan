@@ -581,6 +581,12 @@ impl App {
                 self.open(Screen::CellularApn);
                 return self.arrive_at(Screen::CellularApn);
             }
+            // The card the call goes on is chosen from the list its row
+            // opens, as a network added by hand chooses its protection, and
+            // a call the runtime holds or was asked for is dialled again on
+            // the card chosen.
+            Action::ChooseCard => self.choose_card(),
+            Action::PickCard(slot) => return self.card_chosen(slot, now),
             Action::TypeInto(field) => {
                 let a = self.state.adding.as_mut().expect("the fields are on the page that adds a network");
                 if a.field != field {
@@ -609,7 +615,10 @@ impl App {
             // on it the finger is puts its cursor, as the touch is read.
             Action::Caret => {}
             Action::CloseChoices => {
-                self.state.adding.as_mut().expect("the protections open on the page that adds a network").choosing = false;
+                match self.state.cellular_choosing {
+                    true => self.state.cellular_choosing = false,
+                    false => self.state.adding.as_mut().expect("the protections open on the page that adds a network").choosing = false,
+                }
                 self.refresh();
             }
             // Asking takes a network, which the WLAN page joins.

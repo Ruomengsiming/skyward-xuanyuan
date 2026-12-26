@@ -5,7 +5,7 @@
 //! a time zone by its name in the tz database, a part or a place by its
 //! name, so a later version that lists them otherwise reads them the same.
 
-use crate::app::{Place, State, SystemZone, SCREEN_OFF, TIME_ZONES};
+use crate::app::{Place, State, SystemZone, SCREEN_OFF, SIM_SLOTS, TIME_ZONES};
 use crate::Lang;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,9 @@ pub struct Settings {
     /// The WLAN's switch is on, and the WLAN comes on again with the
     /// recovery.
     pub wlan: bool,
+    /// The slot whose card the data call goes on, where the user chose one;
+    /// none while the card the call was last up on is the one it goes on.
+    pub cellular_slot: Option<u8>,
     pub install: Install,
     pub backup: Backup,
     pub logs: Logs,
@@ -144,6 +147,7 @@ impl Settings {
             file_transfer: state.file_transfer,
             adb: state.adb,
             wlan: state.wlan_on,
+            cellular_slot: state.cellular_slot,
             install: Install { check_signature: state.check_signature, keep_recovery: state.keep_recovery },
             backup: Backup {
                 parts: names(&state.backup, &PARTS),
@@ -208,6 +212,7 @@ impl Settings {
         state.file_transfer = self.file_transfer;
         state.adb = self.adb;
         state.wlan_on = self.wlan;
+        state.cellular_slot = self.cellular_slot.filter(|slot| SIM_SLOTS.contains(slot));
         state.check_signature = self.install.check_signature;
         state.keep_recovery = self.install.keep_recovery;
         state.backup = picked(&self.backup.parts, &PARTS);
@@ -354,6 +359,7 @@ mod tests {
             file_transfer: false,
             adb: false,
             wlan_on: true,
+            cellular_slot: Some(2),
             check_signature: true,
             keep_recovery: false,
             backup: [false, true, true, true, false],
@@ -371,6 +377,7 @@ mod tests {
         assert_eq!((back.lang, back.screen_off, back.time_zone), (Lang::En, 6, zone("America/New_York")));
         assert!(!back.follow_system_zone && back.wlan_on);
         assert!(!back.adb && !back.file_transfer, "each of the port's switches off");
+        assert_eq!(back.cellular_slot, Some(2), "the card the data call goes on");
         assert_eq!(back.system_zone, state.system_zone, "a zone of the system's that the pages do not list");
     }
 
@@ -445,6 +452,7 @@ mod tests {
             brightness: 17.5,
             vibration: f32::NAN,
             screen_off: 7,
+            cellular_slot: Some(7),
             time_zone: "Mars/Olympus".into(),
             system_time_zone: Some("Mars/Olympus".into()),
             backup: Backup { parts: vec!["boot".into(), "photos".into()], to: "cloud".into(), ..Backup::default() },
@@ -457,6 +465,7 @@ mod tests {
         assert_eq!((state.brightness, state.vibration), (start.brightness, start.vibration));
         assert_eq!((state.screen_off, state.time_zone, state.backup_to, state.logs_to), (start.screen_off, start.time_zone, start.backup_to, start.logs_to));
         assert!(!state.language_chosen);
+        assert_eq!(state.cellular_slot, None, "a card slot this version has not is left out");
         assert_eq!(state.system_zone, None, "a zone the recovery carries no rules for");
         assert_eq!(state.backup, [true, false, false, false, false], "a part this version has not is left out");
         assert_eq!(state.logs, [false, true, true, true], "a log this version has not is not one to leave out");

@@ -3518,6 +3518,21 @@ pub fn cellular(cx: &Ctx) -> Frame {
         let list = widgets::list(&mut c, t, f, y, &rows);
         y = list.bottom;
     }
+    // The card the call goes on, and the rule that picked it where it is not
+    // the user's own choice: touching it opens the list of cards over its
+    // row, as a network added by hand opens its protections.
+    let (slot, choice) = s.cellular_card();
+    let name = texts::cellular::card(l, u64::from(slot));
+    let mut row = Row::new(l.pick(texts::cellular::USED_CARD)).trail(Trail::Choice(&name));
+    if let Some(origin) = choice.said(l) {
+        row = row.subtitle(origin);
+    }
+    // Held down while its list is open, as the stock row stays.
+    let tone = if s.cellular_choosing { Tone::page(&t.pressed()) } else { Tone::page(t) };
+    let used = widgets::list_toned(&mut c, t, f, y + t.m.card_gap, &[row], &tone);
+    out.extend(hits(&used.rows, &[Action::ChooseCard]));
+    let used_row = used.rows[0];
+    y = used.bottom;
     // The PIN a card waits for is typed on a page of its own, with the tries
     // it has left under its row; a card that wants its PUK or that is blocked
     // is said rather than answered.
@@ -3564,7 +3579,23 @@ pub fn cellular(cx: &Ctx) -> Frame {
         }
         y = widgets::detail_grid(&mut c, t, f, y, &items);
     }
-    Frame::new(t, fit(c, t, y), out, title, top)
+    if !s.cellular_choosing {
+        return Frame::new(t, fit(c, t, y), out, title, top);
+    }
+    // A touch anywhere off the list closes it. The list is the cards the
+    // modem has, the one the call goes on ticked: a slot no card answered in
+    // is not one to put a call on, and choosing it says so.
+    out.clear();
+    out.push(Hit { rect: Rect::new(0.0, 0.0, t.m.w as f32, t.m.h as f32), action: Action::CloseChoices });
+    let slots: Vec<u8> = cell.sims.iter().map(|sim| sim.slot).collect();
+    let names: Vec<String> = slots.iter().map(|&n| texts::cellular::card(l, u64::from(n))).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let chosen = slots.iter().position(|&n| n == slot);
+    let held = slots.iter().position(|&n| s.held.contains(&Action::PickCard(n)));
+    let list = widgets::choices(&mut c, t, f, used_row, &names, chosen, held);
+    let picks: Vec<Action> = slots.iter().map(|&n| Action::PickCard(n)).collect();
+    out.extend(hits(&list, &picks));
+    Frame::new(t, c, out, title, top)
 }
 
 /// The PIN the card in `s.pin_slot` waits for, typed on the screen's keyboard,

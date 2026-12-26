@@ -6,6 +6,10 @@
 
 use super::*;
 
+/// The slots the phone's modem has a card reader for, in the order the pages
+/// list them.
+pub const SIM_SLOTS: [u8; 2] = [1, 2];
+
 /// A card in the phone, as the runtime read it off the modem: the slot it is
 /// in, the state UIM reports of it, the network it is of, and the signal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -81,6 +85,38 @@ pub struct CardView {
     pub bars: Option<u32>,
     pub dbm: Option<i32>,
     pub technology: String,
+}
+
+/// How mobile data's bytes went between the last two readings of the
+/// counters of its interface, which only the status bar shows: which way
+/// they went at all, and how many went each second over the time that
+/// passed between the readings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Flow {
+    pub receiving: bool,
+    pub sending: bool,
+    pub rx: u64,
+    pub tx: u64,
+}
+
+/// How the card the call goes on was arrived at, which the page says under
+/// the row that names it: a card the user chose is theirs whatever else the
+/// phone holds, and with none chosen the one the call was last up on is
+/// what the phone goes on with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardChoice {
+    /// The card the user chose, which is one the phone holds.
+    Chosen,
+    /// The card the call was last up on, which is the last one that served
+    /// a call.
+    LastUp,
+    /// The first card that is ready, where no call has been up yet.
+    FirstReady,
+    /// The first card the phone holds, where none of them is ready yet.
+    FirstHeld,
+    /// No card at all: the slot named is asked for, and the runtime says
+    /// there is none in it.
+    None,
 }
 
 /// What the runtime read of the modem and the call, as one snapshot: the host
@@ -178,6 +214,41 @@ impl Cellular {
             (true, true) => None,
         }
     }
+
+    /// The card in `slot`, as the runtime read it.
+    pub fn card(&self, slot: u8) -> Option<&Sim> {
+        self.sims.iter().find(|sim| sim.slot == slot)
+    }
+
+    /// Whether the phone holds a card in `slot`: a slot no card answered in
+    /// is no card to put a call on.
+    pub fn holds(&self, slot: u8) -> bool {
+        self.card(slot).is_some_and(Sim::holds)
+    }
+
+    /// The signal the call's own card has, in the status bar's four bars:
+    /// none where the modem measured nothing, and of no card but the one the
+    /// call is on, which is the one the runtime measured.
+    pub fn call_bars(&self) -> Option<u8> {
+        let sim = self.card(self.active_slot?)?;
+        let bars = u8::try_from(sim.bars?).ok()?;
+        Some(bars.min(4))
+    }
+}
+
+impl CardChoice {
+    /// How the card was arrived at, in the pages' words: none where there is
+    /// no card to say anything of, which the page says by naming none.
+    pub fn said(self, l: Lang) -> Option<&'static str> {
+        use texts::cellular as said;
+        Some(l.pick(match self {
+            CardChoice::Chosen => said::SLOT_CHOSEN,
+            CardChoice::LastUp => said::SLOT_AUTO_LAST,
+            CardChoice::FirstReady => said::SLOT_AUTO_READY,
+            CardChoice::FirstHeld => said::SLOT_AUTO_HELD,
+            CardChoice::None => return None,
+        }))
+    }
 }
 
 impl Sim {
@@ -230,6 +301,12 @@ impl Sim {
     /// measured at nothing.
     pub fn fan(&self) -> Option<u8> {
         self.bars.map(|bars| fmt::cell_signal_level(i32::try_from(bars).unwrap_or(i32::MAX)))
+    }
+
+    /// Whether the phone holds this card: a slot the modem answered nothing
+    /// in is `absent`.
+    pub fn holds(&self) -> bool {
+        self.state != "absent"
     }
 }
 
@@ -290,11 +367,73 @@ impl App {
     /// The card the call goes on: the one it is on already, else the first
     /// card that is ready, else the first.
     pub fn cellular_subscription(&self) -> u8 {
-        self.state
-            .cellular
-            .as_ref()
-            .and_then(|c| c.active_slot.or_else(|| c.sims.iter().find(|sim| sim.state == "ready").map(|sim| sim.slot)))
-            .unwrap_or(1)
+        self.state.cellular_card().0
+    }
+
+    /// How mobile data's bytes went between the last two readings of its
+    /// interface's counters, which only the status bar shows.
+    pub fn set_cellular_flow(&mut self, flow: Flow) {
+        if self.state.cellular_flow != flow {
+            self.state.cellular_flow = flow;
+            self.dirty = true;
+        }
+    }
+
+    /// What the status bar shows of mobile data: the signal as four bars
+    /// wherever the modem measured it, the arrows of the bytes going each
+    /// way, and how fast they went in all.
+    ///
+    /// The bars are the call's own card's, and stand only where a
+    /// measurement of it holds: a row of empty bars would read as a signal
+    /// measured at nothing, which is a different thing from one nothing
+    /// measured. Nothing shows at all where there is neither a measurement
+    /// nor a call.
+    pub fn cell_mark(&self) -> Option<CellMark> {
+        let c = self.state.cellular.as_ref()?;
+        let level = c.call_bars();
+        if level.is_none() && !c.connected {
+            return None;
+        }
+        let flow = self.state.cellular_flow;
+        let (speed, unit) = fmt::speed(flow.rx + flow.tx);
+        Some(CellMark { level, data: c.connected, receiving: flow.receiving, sending: flow.sending, speed, unit })
+    }
+
+    /// Open the list of cards the row that names the one used offers.
+    pub fn choose_card(&mut self) {
+        self.state.cellular_choosing = true;
+        // The page draws the row held down while its list is open.
+        self.row_press = None;
+        self.row_art = None;
+        self.refresh();
+    }
+
+    /// The card chosen for the call: a card the phone does not hold is not
+    /// one to choose, and says so; any other is kept, and a call already
+    /// asked for is dialled again on it. Returns what the runtime is asked
+    /// for, which is nothing while no call was asked for.
+    pub fn card_chosen(&mut self, slot: u8, now: u64) -> Vec<Effect> {
+        self.state.cellular_choosing = false;
+        let l = self.state.lang;
+        let Some(cell) = self.state.cellular.as_ref() else { return Vec::new() };
+        if !cell.holds(slot) {
+            let said = texts::cellular::slot_absent(l, u64::from(slot));
+            self.say(&said, now);
+            self.refresh();
+            return Vec::new();
+        }
+        // The call the runtime holds, or the one it was asked for: either
+        // is on the card the call was going on, so a card chosen in its
+        // stead is asked for again on the new one.
+        let dialling = self.state.cellular_on || cell.enabled || cell.connected;
+        let was = self.state.cellular_card().0;
+        self.state.cellular_slot = Some(slot);
+        self.state.cellular_reply = None;
+        self.refresh();
+        match dialling && was != slot {
+            true => vec![Effect::Cellular(true)],
+            false => Vec::new(),
+        }
     }
 
     /// Open the PIN page for the card in `slot`, empty.
@@ -303,6 +442,32 @@ impl App {
         self.state.pin_digits.clear();
         self.state.layer = Layer::Digits;
         self.open(Screen::CellularPin);
+    }
+}
+
+impl State {
+    /// The card the data call goes on, and how it was arrived at: the one
+    /// the user chose while the phone holds it; else the one the call was
+    /// last up on; else the first card that is ready; else the first the
+    /// phone holds; and with no card at all slot 1, which the runtime
+    /// refuses as a slot with no card in it.
+    pub fn cellular_card(&self) -> (u8, CardChoice) {
+        let Some(cell) = self.cellular.as_ref() else {
+            return (self.cellular_slot.unwrap_or(1), CardChoice::None);
+        };
+        if let Some(slot) = self.cellular_slot.filter(|&slot| cell.holds(slot)) {
+            return (slot, CardChoice::Chosen);
+        }
+        if let Some(slot) = cell.active_slot.filter(|&slot| cell.holds(slot)) {
+            return (slot, CardChoice::LastUp);
+        }
+        if let Some(sim) = cell.sims.iter().find(|sim| sim.state == "ready") {
+            return (sim.slot, CardChoice::FirstReady);
+        }
+        if let Some(sim) = cell.sims.iter().find(|sim| sim.holds()) {
+            return (sim.slot, CardChoice::FirstHeld);
+        }
+        (self.cellular_slot.unwrap_or(1), CardChoice::None)
     }
 }
 
@@ -429,5 +594,100 @@ mod tests {
         assert!(tap(&mut app, &f, &i, Action::Type(Cap::Enter)).is_empty());
         assert_eq!(app.state.apn_set, "ctnet");
         assert_eq!(toast(&app), Some("已保存。移动数据是关闭的，开启后会用它拨号。"));
+    }
+
+    #[test]
+    fn the_card_the_call_goes_on_is_chosen_from_the_list_its_row_opens() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        let mut view = snapshot(vec![card(1, "ready", 3), card(2, "ready", 3)], None);
+        view.active_slot = Some(1);
+        app.set_cellular(Some(Cellular::from_view(&view)));
+        tap(&mut app, &f, &i, Action::Open(Screen::Cellular));
+        assert!(!app.frame(&f, &i).hits.iter().any(|h| h.action == Action::PickCard(2)), "the list is shut until its row is touched");
+        assert!(tap(&mut app, &f, &i, Action::ChooseCard).is_empty());
+        assert!(app.state.cellular_choosing, "the row opens the list of cards");
+        let picks: Vec<Action> = app.frame(&f, &i).hits.iter().map(|h| h.action).filter(|a| matches!(a, Action::PickCard(_))).collect();
+        assert_eq!(picks, vec![Action::PickCard(1), Action::PickCard(2)], "each card the modem has");
+        assert_eq!(tap(&mut app, &f, &i, Action::PickCard(2)), vec![Effect::Cellular(true)], "a call asked for is dialled again on the card chosen");
+        assert!(!app.state.cellular_choosing, "the list closes on the card chosen");
+        assert_eq!(app.state.cellular_card(), (2, CardChoice::Chosen));
+    }
+
+    #[test]
+    fn the_card_the_call_goes_on_is_the_one_chosen_else_the_one_last_up_else_the_first_ready() {
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.set_cellular(Some(Cellular::from_view(&snapshot(vec![card(1, "pin_required", 3), card(2, "ready", 3)], None))));
+        assert_eq!(app.state.cellular_card(), (2, CardChoice::FirstReady), "no call has been up, so the first card that is ready");
+        assert_eq!(app.cellular_subscription(), 2);
+        // A call was up on slot 1 before: that is the card it goes on.
+        let mut view = snapshot(vec![card(1, "ready", 3), card(2, "ready", 3)], None);
+        view.active_slot = Some(1);
+        view.enabled = false;
+        app.set_cellular(Some(Cellular::from_view(&view)));
+        assert_eq!(app.state.cellular_card(), (1, CardChoice::LastUp), "the card the call was last up on");
+        assert_eq!(app.cellular_subscription(), 1);
+        // The card chosen is kept for the next call with mobile data off.
+        assert!(app.card_chosen(2, 0).is_empty());
+        assert_eq!(app.state.cellular_card(), (2, CardChoice::Chosen));
+        assert_eq!(app.cellular_subscription(), 2, "the runtime is told the card chosen");
+        // A card that is no longer in the phone is not one to go on with, and
+        // one that is not there at all is not one to choose.
+        let mut view = snapshot(vec![card(1, "ready", 3), card(2, "absent", 0)], None);
+        view.active_slot = Some(1);
+        view.enabled = false;
+        app.set_cellular(Some(Cellular::from_view(&view)));
+        assert_eq!(app.state.cellular_card(), (1, CardChoice::LastUp));
+        assert!(app.card_chosen(2, 0).is_empty());
+        assert_eq!(toast(&app), Some("卡 2 未插卡，不能选。"));
+        assert_eq!(app.state.cellular_slot, Some(2), "the choice stands as it was");
+    }
+
+    #[test]
+    fn a_card_chosen_while_a_call_is_up_asks_the_runtime_for_the_call_on_it() {
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        let mut view = snapshot(vec![card(1, "ready", 3), card(2, "ready", 3)], None);
+        view.state = String::from("connected");
+        view.connected = true;
+        view.active_slot = Some(1);
+        app.set_cellular(Some(Cellular::from_view(&view)));
+        assert_eq!(app.state.cellular_card(), (1, CardChoice::LastUp));
+        assert_eq!(app.card_chosen(2, 10), vec![Effect::Cellular(true)], "the call is dialled again on the card chosen");
+        assert_eq!(app.state.cellular_card(), (2, CardChoice::Chosen));
+        assert_eq!(app.cellular_subscription(), 2);
+        assert!(app.card_chosen(2, 20).is_empty(), "the card the call goes on already asks for nothing");
+        assert!(app.card_chosen(1, 30) == vec![Effect::Cellular(true)], "another card is asked for");
+        assert_eq!(app.state.cellular_card(), (1, CardChoice::Chosen));
+    }
+
+    #[test]
+    fn the_status_bar_shows_the_signal_of_the_card_the_call_is_on_and_the_data_it_carries() {
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        assert!(app.cell_mark().is_none(), "a phone with no modem has no mark");
+        let mut view = snapshot(vec![card(1, "ready", 3), card(2, "ready", 3)], None);
+        app.set_cellular(Some(Cellular::from_view(&view)));
+        assert!(app.cell_mark().is_none(), "no call is up and the modem measured nothing");
+        // A call up on slot 1: the bars are that card's, and of no other.
+        view.state = String::from("connected");
+        view.connected = true;
+        view.active_slot = Some(1);
+        view.cards = vec![
+            CardView { slot: 1, subscription: 1, state: "ready".into(), retries: Some(3), bars: Some(3), dbm: Some(-80), ..CardView::default() },
+            CardView { slot: 2, subscription: 2, state: "ready".into(), retries: Some(3), bars: Some(4), ..CardView::default() },
+        ];
+        app.set_cellular(Some(Cellular::from_view(&view)));
+        let mark = app.cell_mark().expect("the bar shows a call that is up");
+        assert_eq!((mark.level, mark.data), (Some(3), true), "the bars are the call's own card's");
+        assert_eq!((mark.receiving, mark.sending, mark.speed.as_str(), mark.unit), (false, false, "0.00", "KB/s"));
+        app.set_cellular_flow(Flow { receiving: true, sending: false, rx: 42_000, tx: 0 });
+        let mark = app.cell_mark().unwrap();
+        assert_eq!((mark.receiving, mark.sending, mark.speed.as_str()), (true, false, "41.0"), "the bytes and how fast they went");
+        // A call asked for but not up, with nothing measured: no mark at all.
+        let mut view = view.clone();
+        view.connected = false;
+        view.state = String::from("pin_required");
+        view.active_slot = None;
+        app.set_cellular(Some(Cellular::from_view(&view)));
+        assert!(app.cell_mark().is_none(), "a call held back by a PIN shows nothing");
     }
 }
